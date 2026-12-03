@@ -132,7 +132,7 @@
     : "";
   const google = document.getElementById("google");
   const notice = document.getElementById("status");
-  // A server offers Google sign-in only where it can start one: the check
+  // A server offers sign-in only where it can start one: the check
   // answers 503 when it is not configured and 404 where it is not installed.
   fetch("/auth/login/ready", { cache: "no-store" }).then(
     (response) => {
@@ -141,6 +141,9 @@
         return;
       }
       if (target) google.href = `/auth/login?next=${encodeURIComponent(target)}`;
+      if (response.headers.get("X-Login-Provider") === "Discord") {
+        google.textContent = "Sign in with Discord";
+      }
       google.hidden = false;
     },
     () => {

@@ -15,12 +15,14 @@ ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-default-groups --extra server --no-install-project
+COPY deploy/docker/discord-requirements.txt /tmp/discord-requirements.txt
 COPY .gitignore LICENSE ./
 COPY trackinizer/ ./trackinizer/
 COPY --from=web /build/web/dist/ ./trackinizer/web/dist/
 ARG TRACKINIZER_BUILD_VERSION=0.0.0+docker
 RUN SETUPTOOLS_SCM_PRETEND_VERSION="$TRACKINIZER_BUILD_VERSION" \
-    uv sync --frozen --no-default-groups --extra server --no-editable
+    uv sync --frozen --no-default-groups --extra server --no-editable \
+    && uv pip install --python /app/.venv/bin/python --require-hashes -r /tmp/discord-requirements.txt
 
 FROM python:3.14-slim-trixie
 ENV PYTHONUNBUFFERED=1 \
@@ -30,9 +32,10 @@ RUN groupadd --gid 10001 trackinizer \
     && useradd --uid 10001 --gid trackinizer --create-home trackinizer \
     && install -d -m 0700 -o trackinizer -g trackinizer /var/lib/trackinizer/data
 COPY --from=builder /app/.venv/ /app/.venv/
+COPY deploy/docker/server.py /app/docker-server.py
 USER trackinizer
 EXPOSE 8765
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s \
     CMD ["python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8765/openapi.json', timeout=3).close()"]
-ENTRYPOINT ["trackinizer", "--host", "0.0.0.0"]
+ENTRYPOINT ["python", "/app/docker-server.py", "--host", "0.0.0.0"]
 CMD ["--engine", "pg"]
