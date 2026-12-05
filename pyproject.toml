@@ -76,6 +76,7 @@ dynamic = ["version"]
 
 [project.scripts]
 trackinizer = "trackinizer.server.entry:main"
+trackinizer-mcp = "trackinizer.mcp.server:main"
 trax = "trackinizer.trax.cli:main"
 
 [dependency-groups]
@@ -104,9 +105,8 @@ test = [
     # Bundles libpq, so pytest-postgresql's autoloaded plugin imports everywhere.
     "psycopg[binary]>=3.3.6",
     "pytest-postgresql>=9.1.1",
-    # The server's and the embedding add-on's tests import their packages; CI
-    # syncs groups, never extras.
-    "trackinizer[embedding]",
+    # Server, embedding, and MCP tests import their packages through this group.
+    "trackinizer[embedding,mcp]",
     # web/hatch_build_test.py imports the build hook, which subclasses hatchling's.
     "hatchling>=1.33.0",
 ]
@@ -135,6 +135,8 @@ debug = [
 ]
 
 [project.optional-dependencies]
+# The agent-facing stdio adapter uses the client without the server extra.
+mcp = ["mcp>=2.3.0"]
 cpu = [
     "torch",
     "torchao",

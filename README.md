@@ -126,6 +126,106 @@ Optionally, for a real Postgres backend (default uses the pglite engine),
   sudo apt install -y postgresql "postgresql-$PG_MAJOR-pgvector"
   ```
 
+### MCP for agents
+
+Install the optional stdio adapter with
+`uv tool install 'trackinizer[mcp]'`. Register `trackinizer-mcp` as a local stdio
+command in your MCP client. For example, with an existing `trax` profile:
+
+```bash
+sagent mcp add -s user trackinizer -- trackinizer-mcp --profile my-trackinizer
+```
+
+The adapter uses the same connection settings as `trax`. You can also pass
+`TRACKINIZER_URL` and `TRACKINIZER_TOKEN_FILE` in the MCP client's process
+environment. Use a dedicated viewer token for lookup and a writer token for
+recording work.
+
+The [trax MCP skill](trackinizer/trax/docs/skills/trax-mcp/SKILL.md) gives agents
+guidance for finding work, managing claims, and recording evidence.
+
+| Area | Tools |
+| --- | --- |
+| Browse and audit | `describe_schema`, `list_inquiries`, `get_inquiry`, `search_inquiries`, `get_related_inquiries`, `list_changes` |
+| Work queue | `next_issue`, `claim_next_issue`, `create_issue`, `create_subissue`, `add_issue_dependency`, `assign_issue`, `transition_issue`, `release_issue` |
+| Records and links | `create_artifact`, `create_belief`, `create_experiment`, `create_codechange`, `update_inquiry`, `link_inquiries`, `update_link`, `unlink_inquiries`, `link_evidence` |
+| Results and research | `record_issue_output`, `file_issue_result`, `create_inquiry_batch`, `get_belief_assessment`, `query_experiment_metrics`, `get_inquiry_cost`, `search_sessions` |
+
+Add `--write` to advertise the graph and work-queue write tools. Trackinizer
+applies the token's permissions on every call. Use the same `idempotency_key`
+when retrying a create, batch item, claim, or message. Issue assignment,
+release, and status transitions require the expected owner or status.
+`file_issue_result` and `create_inquiry_batch` create records and links in one
+transaction. `link_evidence` uses `favors` for context, `proves` for load-bearing
+evidence, and negative valence to represent contradiction.
+
+Add one or more `--group` flags for optional tools. The underlying deployment
+must support the corresponding API, and the token needs its normal permissions.
+
+| Flag | Tools |
+| --- | --- |
+| `--group sessions` | `list_sessions`, `get_session`, `get_session_records`, `send_session_message` (write) |
+| `--group workspaces` | `list_workspaces`, `list_canvases`, `get_canvas`, `update_canvas` (write) |
+| `--group operations` | `list_hosts`, `list_jobs`, `get_job`, `read_job_log`, `get_code_snapshot` |
+
+List tools expose bounded pages. Related inquiries use offsets, change history
+uses `next_after_id`, and session records use the exclusive `next_after_idx`
+within one capture part. For inquiry filters, pass clauses such as
+`{"field":"owner","op":"is","value":"my-agent"}`. `describe_schema` returns the
+server's edge directions and annotations.
+
+#### Streamable HTTP
+
+Run the MCP adapter alongside an authenticated Trackinizer instance and
+proxy `/mcp` over HTTPS to the adapter. For a proxy on the same host:
+
+```bash
+trackinizer-mcp --transport streamable-http \
+  --upstream http://127.0.0.1:8765 \
+  --allowed-host trackinizer.example.com
+```
+
+The adapter listens on `127.0.0.1:8766` by default. Route
+`https://trackinizer.example.com/mcp` to `http://127.0.0.1:8766/mcp`
+and preserve the request's `Host` and `Authorization` headers. Use
+`--allowed-origin https://trackinizer.example.com` if a browser client
+sends that Origin. You can also set the upstream with `TRACKINIZER_URL`.
+
+Configure your MCP client for Streamable HTTP at that HTTPS URL and set
+`Authorization: Bearer <Trackinizer API token>`. The token travels on
+each request. Use a viewer token for lookup and a writer token with
+`--write` on the adapter for mutations. Optional tool groups use the same
+`--group` flags as stdio. This endpoint supports clients that can send a
+configured bearer token. The upstream must have Trackinizer authentication
+enabled, including when the adapter and upstream share a host.
+
+#### Run the MCP adapter with Docker Compose
+
+`compose.mcp.yaml` builds the standalone `trackinizer-mcp` service and
+connects to an existing authenticated Trackinizer instance. Set the API URL
+and the hostname clients use to reach the MCP adapter:
+
+```bash
+export TRACKINIZER_URL=https://trackinizer.example.com
+export TRACKINIZER_MCP_HOST=trackinizer.example.com
+docker compose -f compose.mcp.yaml up --build --wait
+```
+
+For a Git-based Docker Compose application on Coolify, use
+`/compose.mcp.yaml` as the Compose location and add those two environment
+variables. Assign the `trackinizer-mcp` service an HTTPS route on port
+`8766` and path `/mcp`. Under **Advanced → Proxy**, set **Path prefixes**
+to **Keep paths as-is** so the adapter receives `/mcp`. The same hostname
+can serve the existing web application through its root route. For a
+dedicated MCP hostname, set `TRACKINIZER_MCP_HOST` to that hostname.
+[Coolify domain routing](https://coolify.io/docs/core/networking/domains#control-prefix-stripping)
+
+Set `TRACKINIZER_MCP_WRITE=1` to enable mutation tools. Set
+`TRACKINIZER_MCP_ORIGIN` to the browser client's origin if it sends an
+`Origin` header. API tokens are configured on each MCP client. The image
+health check expects `401` from an unauthenticated request to `/mcp`.
+After adding the proxy route, verify a real viewer token in your MCP client.
+
 ### Docker Compose
 
 From a checkout with Docker and the Compose plugin installed, run:

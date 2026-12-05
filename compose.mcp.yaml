@@ -1,0 +1,16 @@
+services:
+  trackinizer-mcp:
+    build:
+      context: .
+      target: mcp
+    environment:
+      TRACKINIZER_URL: "${TRACKINIZER_URL:-}"
+      TRACKINIZER_MCP_WRITE: "${TRACKINIZER_MCP_WRITE:-0}"
+    command:
+      - --allowed-host
+      - "${TRACKINIZER_MCP_HOST:-localhost}"
+      - --allowed-origin
+      - "${TRACKINIZER_MCP_ORIGIN:-}"
+    expose:
+      - "8766"
+    restart: unless-stopped

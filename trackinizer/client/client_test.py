@@ -4528,15 +4528,20 @@ def test_next_issue_is_none_when_the_server_names_none() -> None:
 def test_claim_next_issue_posts_owner_actor_and_reason_and_reads_the_claim() -> None:
     sent: list[httpx2.Request] = []
     claimed = {"id": str(uuid.UUID(int=3)), "owner": "ada"}
+    key = uuid.uuid4()
     with _recording(
         sent,
         httpx2.Response(200, json=claimed),
         httpx2.Response(200, content=b""),
     ) as client:
-        first = client.claim_next_issue(owner="ada", actor="bot", reason="queue")
+        first = client.claim_next_issue(
+            owner="ada", actor="bot", reason="queue", idempotency_key=key
+        )
         second = client.claim_next_issue(owner="ada")
 
     assert (first, second) == (claimed, None)
+    assert sent[0].headers["Idempotency-Key"] == str(key)
+    assert sent[1].headers["Idempotency-Key"] != str(key)
     assert [(r.method, r.url.path) for r in sent] == [
         ("POST", "/api/inquiries/next_issue"),
     ] * 2

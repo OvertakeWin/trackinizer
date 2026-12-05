@@ -36,10 +36,21 @@ jobs:
             fi
           done
 
+      - name: Build the MCP image and check bearer authentication is required
+        env:
+          TRACKINIZER_URL: https://trackinizer.invalid
+        run: |
+          docker compose -p trackinizer-mcp-smoke -f compose.mcp.yaml \
+            up --build --wait --wait-timeout 45
+
       - name: Show service logs on failure
         if: failure()
-        run: docker compose logs --no-color
+        run: |
+          docker compose logs --no-color
+          docker compose -p trackinizer-mcp-smoke -f compose.mcp.yaml logs --no-color
 
-      - name: Remove the smoke test stack and volumes
+      - name: Remove the smoke test stacks and volumes
         if: always()
-        run: docker compose down --volumes
+        run: |
+          docker compose down --volumes
+          docker compose -p trackinizer-mcp-smoke -f compose.mcp.yaml down

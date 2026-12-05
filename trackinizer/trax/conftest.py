@@ -575,15 +575,13 @@ class FakeClient:
         owner: Inquiry.Actor,
         actor: Inquiry.Actor | None = None,
         reason: str = "",
+        idempotency_key: uuid.UUID | None = None,
     ) -> dict[str, PlainTree] | None:
         """Record a claim; the fake hands back its canned next-issue row."""
-        self.calls.append(
-            (
-                "claim_next_issue",
-                (),
-                {"owner": owner, "actor": actor, "reason": reason},
-            ),
-        )
+        kwargs: dict[str, object] = {"owner": owner, "actor": actor, "reason": reason}
+        if idempotency_key is not None:
+            kwargs["idempotency_key"] = idempotency_key
+        self.calls.append(("claim_next_issue", (), kwargs))
         return cast(
             dict[str, PlainTree] | None,
             self.next_payload,  # -- fake payload is JSON-shaped.

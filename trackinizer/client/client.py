@@ -628,6 +628,7 @@ class Client:
         owner: Inquiry.Actor,
         actor: Inquiry.Actor | None = None,
         reason: str = "",
+        idempotency_key: uuid.UUID | None = None,
     ) -> dict[str, PlainTree] | None:
         """Atomically claim the next available Issue for ``owner``.
 
@@ -648,6 +649,7 @@ class Client:
           owner: Identity to record as the Issue's new owner.
           actor: Audit actor; ``None`` defaults to the authenticated principal.
           reason: Optional audit context, stored on the change log entry.
+          idempotency_key: Reuse to retry the same claim across client invocations.
 
         Returns:
           result: The claimed Issue's fields, or None if nothing was available.
@@ -659,7 +661,7 @@ class Client:
             body["actor"] = actor
         if reason:
             body["reason"] = reason
-        payload = self.post(where, body=body)
+        payload = self._request("POST", where, body=body, change_id=idempotency_key)
         if payload is None:
             return None
         return dict(_require_mapping(payload, where))
