@@ -23,8 +23,8 @@ services:
     build:
       context: .
       target: server
-    entrypoint:
-      - uvicorn
+    entrypoint: ["uvicorn"]
+    command:
       - --factory
       - trackinizer.addons.embedding.gateway:create_app
       - --host
@@ -32,7 +32,6 @@ services:
       - --port
       - "8767"
       - --no-access-log
-    command: []
     environment:
       TRACKINIZER_EMBEDDING_API_KEY: "${TRACKINIZER_EMBEDDING_API_KEY:-}"
     healthcheck:
