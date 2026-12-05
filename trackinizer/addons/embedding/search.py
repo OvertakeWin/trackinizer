@@ -25,7 +25,7 @@ import re
 
 from treekle import from_plain
 
-from trackinizer.addons.embedding.model import Embedder
+from trackinizer.addons.embedding.model import Embedder, EmbeddingUnavailableError
 from trackinizer.addons.embedding.units import Settings
 from trackinizer.server.notify import tx
 from trackinizer.server.regex_timeout import apply_regex_statement_timeout
@@ -83,16 +83,19 @@ class Nearest:
 
         Returns:
           hits: Nearest first; none for an owner with no vector ``kept`` keeps;
-            ``None`` while the model is not loaded.
+            ``None`` while the model is not loaded or cannot embed a query.
 
         """
         if not self.loaded.is_set():
             return None
-        embedded = (
-            None
-            if isinstance(query, UUID)
-            else vec_to_text(await self.model.embed_query(query))
-        )
+        try:
+            embedded = (
+                None
+                if isinstance(query, UUID)
+                else vec_to_text(await self.model.embed_query(query))
+            )
+        except EmbeddingUnavailableError:
+            return None
         params: list[object]
         async with engine.acquire() as conn:
             if isinstance(query, UUID):

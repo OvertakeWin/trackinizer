@@ -148,3 +148,99 @@ not.
 Browser and agent input never reaches configgle's `deserialize()` or a factory
 path. Only the operator, through flags, unit files or the runner's arguments,
 chooses a deployment.
+
+## Remote embeddings
+
+The packaged `trackinizer.addons.embedding.remote_deployment.remote_embeddings`
+factory enables semantic search with the standard `trackinizer[server]` image
+or install. The local Qwen backend is still the default for a site that builds
+`EmbeddingAddon.Config()` and uses the `embedding` extra.
+
+Enable the remote factory only if your site's data policy permits transmitting
+text to the embedding provider. The sweep sends titles and descriptions of
+Issues and Beliefs, plus titles and abstracts of Papers, including historical
+and access-restricted inquiries. Session transcripts and edge notes are off by
+default. Fused or vector searches send the search query. Keyword-only searches
+stay local. Trackinizer continues to apply its access policy before ranking
+results. The provider sees configured text regardless of which Trackinizer
+users can read it.
+
+### Voyage and Docker Compose
+
+The default provider sends `document` or `query` input to the [native Voyage
+embeddings API](https://docs.voyageai.com/reference/embeddings-api), requesting
+`voyage-4` with `output_dimension=1024`. Set
+`TRACKINIZER_EMBEDDING_API_KEY` as a runtime secret, then run:
+
+```sh
+docker compose -f compose.yaml -f compose.embeddings.yaml up --build --wait
+```
+
+The overlay adds an internal `embedding-gateway` that forwards only
+`POST /embeddings` to the configured upstream URL. It injects the provider
+key and discards provider error bodies. Only the gateway receives the key.
+The API server uses the private relay without credentials and does not need
+network access to the provider. Keep the gateway on dedicated Compose networks
+with no public domain, published port, or untrusted peers. For a credential-free
+provider, set `TRACKINIZER_EMBEDDING_KEY_ENV` to an explicitly empty value.
+
+### Coolify
+
+In the Git repository used by your Coolify Docker Compose application, merge
+the service and network definitions from `compose.embeddings.yaml` into the
+deployment's Compose file. Keep its existing authentication, volumes and
+Trackinizer domain settings. Give the gateway no domain or port mapping.
+Set `TRACKINIZER_EMBEDDING_API_KEY` as a runtime-only secret in Coolify. Only
+the gateway's service definition should map it into a container. The gateway
+needs outbound access to the provider over HTTPS. If you run the MCP adapter
+separately, configure embeddings on the Trackinizer API app that owns the
+database.
+
+### API and indexing settings
+
+| Variable | Purpose |
+| --- | --- |
+| `TRACKINIZER_ADDONS` | Set to `trackinizer.addons.embedding.remote_deployment.remote_embeddings` to opt in. The Compose overlay sets it. |
+| `TRACKINIZER_EMBEDDING_PROVIDER` | `voyage` (default) or `openai` for an OpenAI-compatible endpoint. |
+| `TRACKINIZER_EMBEDDING_ENDPOINT` | Full provider URL ending in `/embeddings`. Defaults to the provider's public API. Set the same value on the API server and gateway. URLs must be free of credentials and query strings. |
+| `TRACKINIZER_EMBEDDING_MODEL` | Provider model name. Defaults to `voyage-4` for Voyage. Required for OpenAI-compatible providers. |
+| `TRACKINIZER_EMBEDDING_REVISION` | Operator-controlled identity for the deployed weights or provider revision. Defaults to `voyage-4` for the default public Voyage model. Required for custom models or endpoints. Change it when the endpoint begins emitting incompatible vectors under the same model name. |
+| `TRACKINIZER_EMBEDDING_DIM` | Expected vector width, default `1024`. Set it to the actual output width, including when omitting the OpenAI dimensions field. |
+| `TRACKINIZER_EMBEDDING_SEND_DIMENSIONS` | Set to `1` to include the optional `dimensions` field for an OpenAI-compatible provider that supports it. Voyage always sends `output_dimension`. |
+| `TRACKINIZER_EMBEDDING_GATEWAY_URL` | Private relay URL, set by the overlay. Leave unset for a direct credential-free endpoint. |
+| `TRACKINIZER_EMBEDDING_KEY_ENV` | Gateway only. Name of the environment variable holding the credential. Defaults to `TRACKINIZER_EMBEDDING_API_KEY`. An explicitly empty value disables the Authorization header. |
+
+For example, set the provider to `openai`, the endpoint to
+`https://embeddings.example.com/v1/embeddings`, the model to your deployment's
+model name, the revision to its weight or release identifier, and the width to
+its actual output dimension. The endpoint must return indexed float arrays.
+
+Customize the packaged factory with `--addon-override PATH=VALUE` or use a site
+factory of your own. To use overrides in Compose, keep `--engine pg` in the
+server command and append the flags. Each indexing surface can be controlled
+independently:
+
+```sh
+--addon-override 'embedding.session_kinds=["UserMessage"]'
+--addon-override 'embedding.edge_notes=true'
+--addon-override 'embedding.inquiry_fields={"Issue":["title","description"]}'
+```
+
+The first two examples **enable additional outbound text**. Use an empty list
+or `false` to keep the respective surface off. An empty inquiry field map
+disables inquiry text indexing independently of notes and transcripts.
+
+The `embedding.model` options include `document_prefix`, `query_prefix`,
+`batch_size` (default 32), `timeout_sec` (default 5 per attempt), `retries`
+(default 1), and `retry_delay_sec` (default 0.25). Queries and documents use
+the same model by default. To use distinct, verified compatible models,
+set `query_model`, `query_revision` and `compatible_space` together.
+Matching dimensions alone do not establish compatibility. Stored vectors are
+keyed by both model identities, preprocessing, width and indexing settings.
+Changing those settings rebuilds the index without searching incompatible rows.
+
+The sweep checks the provider on startup, backfills existing records, applies
+edits, and retries after failures. Fused search falls back to keyword results
+with `semantic: false` and `degraded: true` when query inference is unavailable.
+It tries the vector arm again on subsequent searches. Indexing remains
+eventually consistent while the sweep catches up after downtime.

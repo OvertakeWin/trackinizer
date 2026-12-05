@@ -281,6 +281,20 @@ sign-in requires a separate provider integration. See the [auth docs](trackinize
   back up PostgreSQL separately.
   [Coolify persistent storage docs](https://coolify.io/docs/applications/configuration/persistent-storage)
 
+#### Remote semantic search
+
+Remote embeddings are opt-in. The Compose overlay defaults to Voyage
+`voyage-4` at 1024 dimensions. It sends selected inquiry fields and search
+queries to the provider, and keeps the provider key in a private gateway.
+
+```bash
+# Export TRACKINIZER_EMBEDDING_API_KEY from your secret store first.
+docker compose -f compose.yaml -f compose.embeddings.yaml up --build --wait
+```
+
+See [remote embedding configuration](trackinizer/docs/addons.md#remote-embeddings)
+for Coolify, OpenAI-compatible providers, and indexing controls.
+
 ## The model
 
 Everything in the system is an `Inquiry`, which has two variants: an

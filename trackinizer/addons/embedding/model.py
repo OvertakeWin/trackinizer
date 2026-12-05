@@ -16,7 +16,11 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-__all__ = ["Embedder"]
+__all__ = ["Embedder", "EmbeddingUnavailableError"]
+
+
+class EmbeddingUnavailableError(Exception):
+    """A model could not return a usable embedding for this request."""
 
 
 @runtime_checkable

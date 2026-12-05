@@ -1,0 +1,48 @@
+# Opt-in remote embeddings for compose.yaml.
+x-embedding-provider: &embedding-provider
+  TRACKINIZER_EMBEDDING_PROVIDER: "${TRACKINIZER_EMBEDDING_PROVIDER:-voyage}"
+  TRACKINIZER_EMBEDDING_ENDPOINT: "${TRACKINIZER_EMBEDDING_ENDPOINT:-}"
+
+services:
+  trackinizer:
+    environment:
+      <<: *embedding-provider
+      TRACKINIZER_ADDONS: trackinizer.addons.embedding.remote_deployment.remote_embeddings
+      TRACKINIZER_EMBEDDING_GATEWAY_URL: http://embedding-gateway:8767/embeddings
+      TRACKINIZER_EMBEDDING_MODEL: "${TRACKINIZER_EMBEDDING_MODEL:-}"
+      TRACKINIZER_EMBEDDING_REVISION: "${TRACKINIZER_EMBEDDING_REVISION:-}"
+      TRACKINIZER_EMBEDDING_DIM: "${TRACKINIZER_EMBEDDING_DIM:-1024}"
+      TRACKINIZER_EMBEDDING_SEND_DIMENSIONS: "${TRACKINIZER_EMBEDDING_SEND_DIMENSIONS:-0}"
+    networks:
+      - default
+      - embedding-private
+
+  embedding-gateway:
+    build:
+      context: .
+      target: server
+    entrypoint:
+      - uvicorn
+      - --factory
+      - trackinizer.addons.embedding.gateway:create_app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8767"
+      - --no-access-log
+    command: []
+    environment:
+      <<: *embedding-provider
+      TRACKINIZER_EMBEDDING_API_KEY: "${TRACKINIZER_EMBEDDING_API_KEY:-}"
+      TRACKINIZER_EMBEDDING_KEY_ENV: "${TRACKINIZER_EMBEDDING_KEY_ENV-TRACKINIZER_EMBEDDING_API_KEY}"
+    healthcheck:
+      disable: true
+    networks:
+      - embedding-private
+      - embedding-egress
+    restart: unless-stopped
+
+networks:
+  embedding-private:
+    internal: true
+  embedding-egress:
