@@ -28,6 +28,6 @@ Use the connected Trackinizer server's advertised tool names and schemas. Inquir
 
 ## Capabilities and reporting
 
-Writes require the server's `--write` mode and a token with permission for the operation. If a tool is missing, check the advertised tool list. Session messages and record pages use the `sessions` group, canvas tools use `workspaces`, and host and job inspection uses `operations`. A deployment also needs the corresponding API. Report a missing capability or permission when it blocks the requested operation.
+The advertised tools follow the caller's effective Trackinizer role. Viewer tokens get read tools. Writer and admin tokens also get write tools, subject to the server's record permissions. Session messages and record pages use the `sessions` group, canvas tools use `workspaces`, and host and job inspection uses `operations`. A deployment also needs the corresponding API. Report a missing capability or permission when it blocks the requested operation.
 
 Report the inquiry references and the changes the server confirmed. An empty message delivery list means no session accepted it.

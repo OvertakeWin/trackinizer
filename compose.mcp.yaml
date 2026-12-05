@@ -5,7 +5,6 @@ services:
       target: mcp
     environment:
       TRACKINIZER_URL: "${TRACKINIZER_URL:-}"
-      TRACKINIZER_MCP_WRITE: "${TRACKINIZER_MCP_WRITE:-0}"
     command:
       - --allowed-host
       - "${TRACKINIZER_MCP_HOST:-localhost}"

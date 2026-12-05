@@ -324,10 +324,11 @@ def register_groups(
     if "operations" in groups:
         operations = _OperationsTools(get_client)
         for tool in (
-            operations.list_hosts,
             operations.list_jobs,
             operations.get_job,
             operations.read_job_log,
             operations.get_code_snapshot,
         ):
             server.add_tool(tool, annotations=read)
+        if allow_writes:
+            server.add_tool(operations.list_hosts, annotations=read)

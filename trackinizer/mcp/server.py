@@ -18,6 +18,7 @@ from trackinizer.mcp.common import (
     ClientProvider,
     PageSize,
     Text,
+    key_can_write,
     resolve_issue,
     tool_errors,
 )
@@ -446,12 +447,8 @@ def main() -> int:
     """Run Trackinizer MCP on the selected transport."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", help="Use a named trax profile.")
-    parser.add_argument(
-        "--write",
-        action="store_true",
-        default=os.environ.get("TRACKINIZER_MCP_WRITE") == "1",
-        help="Expose tools that create records, link them, and manage issues.",
-    )
+    # Existing client configurations can still pass the old flag. It grants no access.
+    parser.add_argument("--write", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--group",
         action="append",
@@ -505,12 +502,14 @@ def main() -> int:
                 port=args.listen_port,
                 allowed_hosts=args.allowed_host,
                 allowed_origins=args.allowed_origin,
-                allow_writes=args.write,
                 groups=tuple(args.group),
             )
             return 0
+        client = connect(args)
         make_server(
-            connect(args), allow_writes=args.write, groups=tuple(args.group)
+            client,
+            allow_writes=key_can_write(client, require_key=bool(client.api_key)),
+            groups=tuple(args.group),
         ).run()
     except ModuleNotFoundError as exc:
         if exc.name != "mcp":

@@ -32,6 +32,7 @@ def test_http_auth_uses_only_the_current_requests_token(
 ) -> None:
     uid = str(uuid4())
     profile_key = str(uuid4())
+    roles = {"viewer-key": "viewer", "writer-key": "writer", "admin-key": "admin"}
 
     def backend(request: httpx2.Request) -> httpx2.Response:
         presented = request.headers["Authorization"].removeprefix("Bearer ")
@@ -40,14 +41,15 @@ def test_http_auth_uses_only_the_current_requests_token(
                 return httpx2.Response(429, json={"detail": "busy"})
             if presented == "no-auth-mode":
                 return httpx2.Response(200, json={"role": "admin", "api_key_id": None})
-            if presented not in {"viewer-key", "writer-key"}:
+            if presented not in roles:
                 return httpx2.Response(401, json={"detail": "invalid token"})
-            return httpx2.Response(200, json={"api_key_id": profile_key})
+            return httpx2.Response(
+                200, json={"api_key_id": profile_key, "role": roles[presented]}
+            )
         if request.url.path == "/api/inquiries/next_issue":
             return httpx2.Response(200, json={"title": presented})
         assert request.url.path == "/api/inquiries/issue"
-        if presented != "writer-key":
-            return httpx2.Response(403, json={"detail": "writer role required"})
+        assert roles[presented] in {"writer", "admin"}
         return httpx2.Response(201, json={"id": uid})
 
     def new_client(base_url: str, *, api_key: str) -> Client:
@@ -56,7 +58,7 @@ def test_http_auth_uses_only_the_current_requests_token(
         )
 
     monkeypatch.setattr(http, "Client", new_client)
-    app = http.make_http_app("https://upstream.example.com", allow_writes=True)
+    app = http.make_http_app("https://upstream.example.com")
     with TestClient(app, base_url="http://localhost:8766", headers=_HEADERS) as client:
         body = _tool("next_issue", {})
         unauthorized = client.post("/mcp", json=body)
@@ -101,7 +103,17 @@ def test_http_auth_uses_only_the_current_requests_token(
                 "/mcp", json=request, headers={"Authorization": f"Bearer {token}"}
             )
 
+        def catalog(token: str) -> set[str]:
+            response = post(token, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            return {tool["name"] for tool in response.json()["result"]["tools"]}
+
         with ThreadPoolExecutor(max_workers=2) as executor:
+            viewer_catalog = executor.submit(catalog, "viewer-key")
+            writer_catalog = executor.submit(catalog, "writer-key")
+            assert len(viewer_catalog.result()) == 11
+            assert "create_issue" not in viewer_catalog.result()
+            assert len(writer_catalog.result()) == 30
+            assert "create_issue" in writer_catalog.result()
             viewer = executor.submit(post, "viewer-key", body)
             writer = executor.submit(post, "writer-key", body)
             assert (
@@ -118,3 +130,7 @@ def test_http_auth_uses_only_the_current_requests_token(
         accepted = post("writer-key", write)
         assert accepted.json()["result"]["structuredContent"]["id"] == uid
         assert accepted.status_code == 200
+        assert catalog("admin-key") == catalog("writer-key")
+        roles["writer-key"] = "viewer"
+        assert catalog("writer-key") == catalog("viewer-key")
+        assert post("writer-key", write).json()["result"]["isError"] is True

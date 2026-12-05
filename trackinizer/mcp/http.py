@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
-from uuid import UUID
 
 import re
 
@@ -12,6 +12,7 @@ from mcp.server.transport_security import (
     TransportSecurityMiddleware,
     TransportSecuritySettings,
 )
+from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -20,11 +21,12 @@ import uvicorn
 
 from trackinizer.client.client import Client, server_url
 from trackinizer.client.errors import ClientError
+from trackinizer.mcp.common import key_can_write
 from trackinizer.mcp.server import make_server
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncGenerator, Sequence
 
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -51,25 +53,11 @@ def _unauthorized() -> Response:
     )
 
 
-def _validated_key(client: Client) -> bool:
-    profile = client.get("/api/me/profile")
-    key_id = profile.get("api_key_id") if isinstance(profile, dict) else None
-    if not isinstance(key_id, str):
-        # In no-auth mode the profile endpoint answers 200 as a synthetic admin
-        # even if the supplied bearer is bogus. It has no authenticated key ID.
-        return False
-    try:
-        return UUID(key_id).int != 0
-    except ValueError:
-        return False
-
-
 def make_http_app(
     upstream: str,
     *,
     allowed_hosts: Sequence[str] = (),
     allowed_origins: Sequence[str] = (),
-    allow_writes: bool = False,
     groups: tuple[ToolGroup, ...] = (),
 ) -> ASGIApp:
     """Expose the shared tools at /mcp with a validated client per HTTP request.
@@ -78,7 +66,6 @@ def make_http_app(
       upstream: Fixed Trackinizer API base URL.
       allowed_hosts: Additional Host values accepted from a reverse proxy.
       allowed_origins: Explicit browser origins allowed at the endpoint.
-      allow_writes: Advertise writes. The upstream enforces each token's role.
       groups: Extra tool groups to advertise.
 
     Returns:
@@ -92,19 +79,34 @@ def make_http_app(
         allowed_origins=list(allowed_origins),
     )
     security = TransportSecurityMiddleware(settings)
-    app = make_server(
-        current_client.get, allow_writes=allow_writes, groups=groups
-    ).streamable_http_app(
-        streamable_http_path=_ENDPOINT,
-        stateless_http=True,
-        json_response=True,
-        transport_security=settings,
-        max_request_body_size=1024 * 1024,
-    )
+
+    def role_app(*, writable: bool) -> Starlette:
+        return make_server(
+            current_client.get, allow_writes=writable, groups=groups
+        ).streamable_http_app(
+            streamable_http_path=_ENDPOINT,
+            stateless_http=True,
+            json_response=True,
+            transport_security=settings,
+            max_request_body_size=1024 * 1024,
+        )
+
+    reader_app = role_app(writable=False)
+    writer_app = role_app(writable=True)
+
+    @asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncGenerator[None]:
+        async with (
+            reader_app.router.lifespan_context(reader_app),
+            writer_app.router.lifespan_context(writer_app),
+        ):
+            yield
+
+    lifecycle = Starlette(lifespan=lifespan)
 
     async def authenticated(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
-            await app(scope, receive, send)
+            await lifecycle(scope, receive, send)
             return
         request = Request(scope, receive)
         if request.url.path != _ENDPOINT:
@@ -129,7 +131,9 @@ def make_http_app(
             return
         with Client(base_url, api_key=match[1]) as client:
             try:
-                verified = await anyio.to_thread.run_sync(_validated_key, client)
+                writable = await anyio.to_thread.run_sync(
+                    lambda: key_can_write(client, require_key=True)
+                )
             except ClientError as exc:
                 if exc.status_code == 401:
                     rejected = _unauthorized()
@@ -141,9 +145,7 @@ def make_http_app(
                     )
                 await rejected(scope, receive, send)
                 return
-            if not verified:
-                await _unauthorized()(scope, receive, send)
-                return
+            app = writer_app if writable else reader_app
             binding = current_client.set(client)
             try:
                 await app(scope, receive, send)
@@ -160,7 +162,6 @@ def serve_http(
     port: int,
     allowed_hosts: Sequence[str] = (),
     allowed_origins: Sequence[str] = (),
-    allow_writes: bool = False,
     groups: tuple[ToolGroup, ...] = (),
 ) -> None:
     """Listen for Streamable HTTP connections with Trackinizer bearer auth.
@@ -171,13 +172,11 @@ def serve_http(
       port: Local listen port.
       allowed_hosts: Additional accepted Host values.
       allowed_origins: Accepted browser origins.
-      allow_writes: Advertise write tools.
       groups: Extra tool groups to advertise.
 
     """
     app = make_http_app(
         upstream,
-        allow_writes=allow_writes,
         groups=groups,
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,

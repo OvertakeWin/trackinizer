@@ -60,19 +60,28 @@ def test_write_tools_require_opt_in() -> None:
     }
 
 
-@pytest.mark.parametrize(("write_env", "allow_writes"), [("0", False), ("1", True)])
+@pytest.mark.parametrize(
+    ("role", "allow_writes"), [("viewer", False), ("writer", True)]
+)
 def test_stdio_preserves_the_upstream_port(
-    monkeypatch: pytest.MonkeyPatch, write_env: str, allow_writes: bool
+    monkeypatch: pytest.MonkeyPatch, role: str, allow_writes: bool
 ) -> None:
     monkeypatch.setenv("TRACKINIZER_URL", "http://127.0.0.1:18765")
-    monkeypatch.setenv("TRACKINIZER_MCP_WRITE", write_env)
     monkeypatch.setattr(sys, "argv", ["trackinizer-mcp"])
+
+    def check_role(client: Client, *, require_key: bool) -> bool:
+        assert client.base_url == "http://127.0.0.1:18765"
+        assert require_key is False
+        return role == "writer"
 
     def capture(client: Client, **options: object) -> SimpleNamespace:
         assert client.base_url == "http://127.0.0.1:18765"
         assert options["allow_writes"] is allow_writes
         return SimpleNamespace(run=lambda: None)
 
+    monkeypatch.delenv("TRACKINIZER_TOKEN", raising=False)
+    monkeypatch.delenv("TRACKINIZER_TOKEN_FILE", raising=False)
+    monkeypatch.setattr(server, "key_can_write", check_role)
     monkeypatch.setattr(server, "make_server", capture)
     assert server.main() == 0
 
@@ -97,7 +106,6 @@ def test_optional_groups_keep_writes_separately_gated() -> None:
         "list_workspaces",
         "list_canvases",
         "get_canvas",
-        "list_hosts",
         "list_jobs",
         "get_job",
         "read_job_log",
@@ -106,6 +114,7 @@ def test_optional_groups_keep_writes_separately_gated() -> None:
     assert {t.name for t in write_enabled} - core_writes - extra_reads == {
         "send_session_message",
         "update_canvas",
+        "list_hosts",
     }
     assert all("self" not in t.input_schema["properties"] for t in write_enabled)
 

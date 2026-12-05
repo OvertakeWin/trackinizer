@@ -151,8 +151,9 @@ guidance for finding work, managing claims, and recording evidence.
 | Records and links | `create_artifact`, `create_belief`, `create_experiment`, `create_codechange`, `update_inquiry`, `link_inquiries`, `update_link`, `unlink_inquiries`, `link_evidence` |
 | Results and research | `record_issue_output`, `file_issue_result`, `create_inquiry_batch`, `get_belief_assessment`, `query_experiment_metrics`, `get_inquiry_cost`, `search_sessions` |
 
-Add `--write` to advertise the graph and work-queue write tools. Trackinizer
-applies the token's permissions on every call. Use the same `idempotency_key`
+The MCP advertises tools based on the token's effective Trackinizer role.
+Viewer tokens see read tools. Writer and admin tokens also see write tools.
+Trackinizer applies its record-level permissions on every call. Use the same `idempotency_key`
 when retrying a create, batch item, claim, or message. Issue assignment,
 release, and status transitions require the expected owner or status.
 `file_issue_result` and `create_inquiry_batch` create records and links in one
@@ -166,7 +167,7 @@ must support the corresponding API, and the token needs its normal permissions.
 | --- | --- |
 | `--group sessions` | `list_sessions`, `get_session`, `get_session_records`, `send_session_message` (write) |
 | `--group workspaces` | `list_workspaces`, `list_canvases`, `get_canvas`, `update_canvas` (write) |
-| `--group operations` | `list_hosts`, `list_jobs`, `get_job`, `read_job_log`, `get_code_snapshot` |
+| `--group operations` | `list_hosts` (writer role), `list_jobs`, `get_job`, `read_job_log`, `get_code_snapshot` |
 
 List tools expose bounded pages. Related inquiries use offsets, change history
 uses `next_after_id`, and session records use the exclusive `next_after_idx`
@@ -193,8 +194,8 @@ sends that Origin. You can also set the upstream with `TRACKINIZER_URL`.
 
 Configure your MCP client for Streamable HTTP at that HTTPS URL and set
 `Authorization: Bearer <Trackinizer API token>`. The token travels on
-each request. Use a viewer token for lookup and a writer token with
-`--write` on the adapter for mutations. Optional tool groups use the same
+each request. Use a viewer token for lookup and a writer token for mutations.
+Optional tool groups use the same
 `--group` flags as stdio. This endpoint supports clients that can send a
 configured bearer token. The upstream must have Trackinizer authentication
 enabled, including when the adapter and upstream share a host.
@@ -220,8 +221,7 @@ can serve the existing web application through its root route. For a
 dedicated MCP hostname, set `TRACKINIZER_MCP_HOST` to that hostname.
 [Coolify domain routing](https://coolify.io/docs/core/networking/domains#control-prefix-stripping)
 
-Set `TRACKINIZER_MCP_WRITE=1` to enable mutation tools. Set
-`TRACKINIZER_MCP_ORIGIN` to the browser client's origin if it sends an
+Set `TRACKINIZER_MCP_ORIGIN` to the browser client's origin if it sends an
 `Origin` header. API tokens are configured on each MCP client. The image
 health check expects `401` from an unauthenticated request to `/mcp`.
 After adding the proxy route, verify a real viewer token in your MCP client.
