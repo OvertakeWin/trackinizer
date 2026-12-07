@@ -70,7 +70,8 @@ services:
       - "8767"
       - --no-access-log
     environment:
-      TRACKINIZER_EMBEDDING_API_KEY: "${TRACKINIZER_EMBEDDING_API_KEY:-}"
+      TRACKINIZER_EMBEDDING_KEY_ENV: TRACKINIZER_GATEWAY_VOYAGE_KEY
+      TRACKINIZER_GATEWAY_VOYAGE_KEY: "${TRACKINIZER_EMBEDDING_API_KEY}"
     healthcheck:
       test:
         - CMD
