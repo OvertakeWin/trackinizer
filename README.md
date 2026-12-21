@@ -261,11 +261,11 @@ docker run --rm -p 127.0.0.1:8765:8765 -e TRACKINIZER_DSN trackinizer
 
 **Enable authentication before adding a public domain.** Coolify's proxy
 reaches the container over Docker's network, so the localhost port binding
-doesn't restrict requests through the proxy. Remove `TRACKINIZER_NO_AUTH: "1"`
-from your deployment's Compose file for public hosting. Keep single-user mode
+doesn't restrict requests through the proxy. Set `TRACKINIZER_NO_AUTH=0`
+in your deployment environment for public hosting. Keep single-user mode
 behind private access because every visitor has admin permissions. With
-authentication enabled, `trax` and agents use bearer tokens, and browser
-sign-in requires a separate provider integration. See the [auth docs](trackinizer/docs/api.md#116-auth).
+authentication enabled, `trax` and agents use bearer tokens. See the
+[auth docs](trackinizer/docs/api.md#116-auth).
 
 - Deploy the repository as a Git-based Docker Compose application. Assign a
   dedicated HTTPS hostname to `trackinizer` and set the internal port to `8765`.
@@ -294,6 +294,23 @@ docker compose -f compose.yaml -f compose.embeddings.yaml up --build --wait
 
 See [remote embedding configuration](trackinizer/docs/addons.md#remote-embeddings)
 for Coolify, OpenAI-compatible providers, and indexing controls.
+
+#### Discord sign-in
+
+To enable Discord browser sign-in, register
+`https://trackinizer.example.com/auth/callback` in the Discord Developer Portal
+using your actual HTTPS hostname. In Coolify, set `TRACKINIZER_NO_AUTH=0`,
+`TRACKINIZER_PUBLIC_ORIGIN=https://trackinizer.example.com`, and
+`TRACKINIZER_DISCORD_CLIENT_ID` to the Discord application's Client ID.
+The login flow uses PKCE and does not need the client secret. Session signing
+uses a key generated and persisted in `app-data`.
+
+Invite users using the verified emails on their Discord accounts. On a fresh
+database, set `TRACKINIZER_BOOTSTRAP_ADMIN` to your verified Discord email
+before the first start to create the initial admin. On an existing database,
+use an admin account to add the email to the allowlist. Before opening access,
+check that a signed-out API request receives HTTP 401 and that an invited user
+can complete sign-in.
 
 ## The model
 

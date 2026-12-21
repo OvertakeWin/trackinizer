@@ -4,6 +4,10 @@
 !README.md
 !pyproject.toml
 !uv.lock
+!deploy/
+!deploy/docker/
+!deploy/docker/server.py
+!deploy/docker/discord-requirements.txt
 !trackinizer/
 !trackinizer/**
 **/.env
