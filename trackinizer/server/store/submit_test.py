@@ -99,7 +99,7 @@ class TestSubmit:
         ch, payload = engine.notify_calls[0]
         assert ch == NOTIFY_CHANNEL
         decoded = json_loads(payload, dict[str, object])
-        assert decoded == {"id": str(issue_id)}
+        assert decoded == {"id": str(issue_id), "filed": False}
 
     @pytest.mark.asyncio
     async def test_submit_idempotency_change_log_race_returns_winner(self) -> None:
@@ -1868,6 +1868,34 @@ async def test_codechange_carries_its_sha_to_the_insert_columns(
         principal=None,
         conn=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_batch_stamps_the_producer_as_part_of_creating_the_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, engine = make_store()
+    session, key = new_uuid(), new_uuid()
+    edge_write = AsyncMock(return_value=(None, True))
+    monkeypatch.setattr(store, "_add_edge_on_conn", edge_write)
+
+    (made,) = await store.submit_batch(
+        [SubmitIssue(title="new", account="tester@example.com")],
+        api_key_id=key,
+        actor="author",
+        producer_session=session,
+    )
+    await store.submit_issue(
+        SubmitIssue(title="unrelated", account="tester@example.com"),
+    )
+
+    (edge,) = edge_write.await_args_list
+    assert edge.args == (engine.conn,)
+    assert edge.kwargs["from_id"] == made
+    assert edge.kwargs["to_id"] == session
+    assert edge.kwargs["edge_kind"] == "produced_by"
+    assert edge.kwargs["api_key_id"] == key
+    assert edge.kwargs["actor"] == "author"
 
 
 @pytest.mark.asyncio

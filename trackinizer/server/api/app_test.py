@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Final, Protocol, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
@@ -24,6 +25,7 @@ from trackinizer.conftest import FakeEngine, make_store
 from trackinizer.lib.postgres import PoolAcquireTimeoutError
 from trackinizer.server.access_policy import AccessDeniedError
 from trackinizer.server.api import app, daemon_routes, meta_routes, query
+from trackinizer.server.api._deps import host_changes
 from trackinizer.server.api.app import (
     RequestLoggingMiddleware,
     _RequestLogSpan,
@@ -39,6 +41,7 @@ from trackinizer.server.api.app import (
     unique_violation_handler,
     validation_handler,
 )
+from trackinizer.server.api.daemon_routes import HostPresence
 from trackinizer.server.api.session_relay_routes import ProcessKeySweep
 from trackinizer.server.config import Config, ConfigError, ServiceKeys
 from trackinizer.server.route_iter import iter_routes
@@ -57,7 +60,7 @@ from trackinizer.wire.wire_daemon import JOIN_PATH
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
     from pathlib import Path
 
     from starlette.types import Receive, Scope, Send
@@ -85,9 +88,9 @@ class TestCLIHelpers:
             unique_violation_handler(req, asyncpg.UniqueViolationError("boom")),
         )
         for response, detail in [
-            (fk_response, "foreign key violation"),
-            (check_response, "check constraint violated"),
-            (unique_response, "unique constraint violated"),
+            (fk_response, "A related record is missing or still in use."),
+            (check_response, "Check the values and try again."),
+            (unique_response, "This entry already exists."),
         ]:
             assert response.status_code == 409
             # ``response.body`` is ``bytes | memoryview``; coerce to
@@ -136,7 +139,7 @@ class TestCLIHelpers:
         body = json_loads(bytes(response.body), dict[str, object])
         assert response.status_code == 422
         assert body == {
-            "detail": "the database cannot store a value (SQLSTATE 22021)",
+            "detail": "A value could not be saved (SQLSTATE 22021).",
             "code": "unstorable_value",
         }
         assert quoted not in bytes(response.body).decode()
@@ -195,17 +198,17 @@ _FAILURES: Final[tuple[tuple[Exception, int, str], ...]] = (
     (
         asyncpg.CheckViolationError("private-constraint"),
         409,
-        "check constraint violated",
+        "Check the values and try again.",
     ),
     (
         asyncpg.ForeignKeyViolationError("private-constraint"),
         409,
-        "foreign key violation",
+        "A related record is missing or still in use.",
     ),
     (
         asyncpg.UniqueViolationError("private-constraint"),
         409,
-        "unique constraint violated",
+        "This entry already exists.",
     ),
     (asyncpg.CharacterNotInRepertoireError("private-value"), 422, "unstorable_value"),
     (
@@ -225,17 +228,17 @@ _FAILURES: Final[tuple[tuple[Exception, int, str], ...]] = (
     (
         asyncpg.QueryCanceledError("canceling statement due to statement timeout"),
         504,
-        "database query timed out",
+        "The request timed out. Try again.",
     ),
     (
         asyncpg.LockNotAvailableError("canceling statement due to lock timeout"),
         503,
-        "database lock busy; retry shortly",
+        "The server is busy. Try again in a moment.",
     ),
     (
         PoolAcquireTimeoutError("postgres pool acquire timed out after 5.00s"),
         503,
-        "database pool busy; retry shortly",
+        "The server is busy. Try again in a moment.",
     ),
 )
 """What each failure route raises, and the status and detail its handler answers."""
@@ -291,7 +294,6 @@ def test_a_bare_app_has_the_servers_handling_and_state_but_no_route() -> None:
         None,
         None,
     )
-    assert built.router.lifespan_context is lifespan
     assert built.routes == []
     # Starlette's ``State`` answers any attribute as ``Any``.
     deployment = cast(object, built.state.deployment)
@@ -300,6 +302,28 @@ def test_a_bare_app_has_the_servers_handling_and_state_but_no_route() -> None:
     assert deployment.manifests == {}
     assert isinstance(canvas, Canvas)
     assert canvas.catalog() == default_canvas().catalog()
+
+
+@pytest.mark.asyncio
+async def test_a_bare_app_runs_the_servers_lifespan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # FastAPI wraps the lifespan it is given in one of its own (0.168), so the bare app's
+    # is told by what it runs, not by identity.
+    ran: list[FastAPI] = []
+
+    @asynccontextmanager
+    async def recorded(served: FastAPI) -> AsyncGenerator[None]:
+        ran.append(served)
+        yield
+
+    monkeypatch.setattr(app, "lifespan", recorded)
+    built = app.bare_app()
+
+    async with built.router.lifespan_context(built):
+        pass
+
+    assert ran == [built]
 
 
 def _raising(error: Exception) -> Callable[[], Awaitable[None]]:
@@ -693,16 +717,24 @@ async def test_lifespan_sweeps_the_terminals_tool_connections_and_live_sessions(
     relays: list[object] = [call.args[0] for call in sweeping.call_args_list]
     assert [type(relay) for relay in relays] == [
         TerminalRelay,
+        HostPresence,
         ToolRelay,
         ProcessKeySweep,
     ]
+    # Presence writes the silent hosts offline, from the rows, with the terminals' relay.
+    presence = relays[1]
+    assert isinstance(presence, HostPresence)
+    assert (presence.engine, presence.terminals) == (engine, relays[0])
+    assert presence.changes is host_changes(fastapi_app)
     # The live sessions' relay is swept, then the process keys it holds none of.
-    swept = relays[2]
+    swept = relays[3]
     assert isinstance(swept, ProcessKeySweep)
     assert (type(swept.relay), swept.store) == (SessionRelay, store)
-    # Tool connections are swept as the configuration says; the rest as terminals are.
+    # Tool connections are swept as the configuration says, presence every 5 s; the rest
+    # as terminals are.
     assert [call.kwargs for call in sweeping.call_args_list] == [
         {},
+        {"interval_sec": 5.0},
         {"interval_sec": 7.0},
         {},
     ]

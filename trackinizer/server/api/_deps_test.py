@@ -53,6 +53,8 @@ from trackinizer.server.api._deps import (
     host_closed,
     host_idle_sec,
     hosts_changed,
+    hosts_follower,
+    session_relay,
     tag_kind,
     tag_row,
     terminal_relay,
@@ -80,6 +82,7 @@ from trackinizer.types.inquiries import (
     WebResult,
     WebSearch,
 )
+from trackinizer.wire.wire_session_relay import ProcessSpec
 from trackinizer.wire.wire_tools import ToolMux
 
 
@@ -410,6 +413,57 @@ def test_host_changes_are_made_once_and_a_write_bumps_its_owner() -> None:
     hosts_changed(_request(app), owner=None)
 
     assert changes.version("ada@example.com") == before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_stream_follows_its_openers_hosts_and_none_with_authentication_off() -> (
+    None
+):
+    app = FastAPI()
+    follower = hosts_follower(_request(app), owner="ada@example.com")
+    assert follower is not None
+    hosts_changed(_request(app), owner="ada@example.com")
+    async with asyncio.timeout(5):
+        assert await anext(follower) == host_changes(app).version("ada@example.com")
+    await follower.aclose()
+
+    app.state.config = Config(auth_disabled=True)
+    assert hosts_follower(_request(app), owner="ada@example.com") is None
+
+
+@pytest.mark.asyncio
+async def test_a_run_change_bumps_its_hosts_owner() -> None:
+    """The relay tells the host; the app reads its owner after the request, and bumps."""
+    app = FastAPI()
+    store, engine = make_store()
+    app.state.store = store
+    app.state.later = Later(sleep=_no_wait)
+    engine.conn.fetchval.return_value = "ada@example.com"
+    host = uuid4()
+    since = host_changes(app).version("ada@example.com")
+
+    _ = session_relay(app).start(
+        uuid4(),
+        ProcessSpec(login_host="laptop"),
+        process_id=uuid4(),
+        host_id=host,
+        host="lab-box",
+        token=f"key-{host.hex}",
+        remote=False,
+        watcher=False,
+    )
+
+    async with asyncio.timeout(5):
+        moved = await host_changes(app).wait("ada@example.com", since=since, wait_sec=5)
+    assert moved == since + 1
+    read = engine.conn.fetchval.call_args
+    assert read is not None
+    assert read.args == ("SELECT owner FROM hosts WHERE id = $1", host)
+
+
+async def _no_wait(delay_sec: float) -> None:
+    """Wait for nothing."""
+    del delay_sec
 
 
 class TestTheTerminalHub:

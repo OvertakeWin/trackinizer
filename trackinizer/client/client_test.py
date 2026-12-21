@@ -16,12 +16,18 @@ import json
 import logging
 import uuid
 
-from treekle import PlainTree, from_plain, json_loads
+from treekle import PlainTree, from_plain, json_dumps, json_loads
 
 import httpx2
 import pytest
 
-from trackinizer.client.client import ArtifactRevision, Client, EdgeWrite, server_url
+from trackinizer.client.client import (
+    ArtifactRevision,
+    Client,
+    EdgeWrite,
+    _Shared,
+    server_url,
+)
 from trackinizer.client.errors import ClientError
 from trackinizer.trax import connection, profile
 from trackinizer.trax.conftest import FakeClient
@@ -70,8 +76,9 @@ from trackinizer.wire.wire_job import (
 )
 from trackinizer.wire.wire_metrics import MetricPoint
 from trackinizer.wire.wire_metrics_query import MetricMaskClause
+from trackinizer.wire.wire_science_chat import CHAT_SHARE_PATH
 from trackinizer.wire.wire_session_ir import ManifestBody, RecordBody
-from trackinizer.wire.wire_session_relay import ProcessSpec
+from trackinizer.wire.wire_session_relay import EventLine, ProcessSpec
 from trackinizer.wire.wire_sessions import SessionAgent, SessionEnd, SessionStart
 from trackinizer.wire.wire_terminals import (
     HOST_TERMINAL_WAIT_PATH,
@@ -1895,6 +1902,34 @@ def test_a_chat_window_reads_no_revision_and_names_the_flag() -> None:
     ]
 
 
+def test_a_chat_share_puts_the_person_and_whether_they_write() -> None:
+    """A client limited to the share route sends it; an answer not a list is refused."""
+    chat = uuid.uuid4()
+    where = f"/api/chats/{chat}/shares/josh@example.com"
+    answers: list[object] = [["josh@example.com"], {"shared_with": []}]
+    seen: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append((request.method, request.url.path, request.url.query.decode()))
+        return httpx2.Response(200, json=answers.pop(0))
+
+    with Client(
+        "https://server",
+        transport=httpx2.MockTransport(handler),
+        routes=[("PUT", CHAT_SHARE_PATH)],
+    ) as client:
+        shared = client.share_chat(chat, "josh@example.com", writes=True)
+        with pytest.raises(ClientError) as malformed:
+            _ = client.share_chat(chat, "josh@example.com", writes=False)
+
+    assert shared == ["josh@example.com"]
+    assert str(malformed.value) == (
+        f"{where} returned a malformed payload: {{'shared_with': []}}"
+    )
+    # As ``hidden`` goes (``canvases``): FastAPI reads ``True`` as true.
+    assert seen == [("PUT", where, "writes=True"), ("PUT", where, "writes=False")]
+
+
 def test_a_capture_posts_once_and_returns_the_picture() -> None:
     canvas, tile = uuid.uuid4(), uuid.uuid4()
     seen: list[tuple[str, str]] = []
@@ -2645,6 +2680,7 @@ class TestSessionMethods:
                 booked="ask",
                 key=key,
             )
+            _ = client.message_agent(lead, "hi", extra={"canvas_id": "c"})
             # The label is the sender's own, never a default.
             with pytest.raises(ValueError, match="from_label"):
                 _ = client.message_agent(lead, "hi", from_session=own, booked="ask")
@@ -2658,6 +2694,11 @@ class TestSessionMethods:
                 "from_session": str(own),
                 "from_label": "Agent",
                 "booked": "ask",
+            },
+            {
+                "to": {"label": "lead", "session": 412},
+                "text": "hi",
+                "extra": {"canvas_id": "c"},
             },
         ]
         assert sent[1][1] == str(key)
@@ -4343,6 +4384,79 @@ def test_export_keeps_selector_order_and_returns_the_streamed_lines() -> None:
         ("filter", '{"field":"labels","op":"is","value":"org:alpha"}'),
         ("filter", '{"field":"labels","op":"ne","value":"private"}'),
     ]
+
+
+def test_an_export_line_longer_than_httpx2s_cap_comes_back_whole() -> None:
+    """httpx2 2.18 caps ``iter_lines`` at 1 MiB; a record is as long as it is.
+
+    The nightly export of alpha and staging failed on such a record from 2026-12-17.
+    """
+    record = '{"row":"' + "x" * (1 << 20) + '"}'
+    body = f'{record}\r\n{{"row":2}}\n'.encode()
+    # Split mid-line, as a socket delivers it.
+    chunks = [body[i : i + 65_536] for i in range(0, len(body), 65_536)]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        del request
+        return httpx2.Response(200, content=iter(chunks))
+
+    with Client("https://server", transport=httpx2.MockTransport(handler)) as client:
+        lines = list(client.export())
+
+    assert lines == [record, '{"row":2}']
+
+
+def test_an_export_whose_last_line_has_no_newline_still_yields_it() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        del request
+        return httpx2.Response(200, content=b'{"row":1}\n{"row":2}\r')
+
+    with Client("https://server", transport=httpx2.MockTransport(handler)) as client:
+        lines = list(client.export())
+
+    assert lines == ['{"row":1}', '{"row":2}']
+
+
+def test_an_export_line_holding_a_unicode_line_separator_stays_one_line() -> None:
+    # The server writes JSON with ``ensure_ascii=False``, so U+2028 reaches the wire
+    # raw, and ``str.splitlines``, which httpx2's line decoder uses, splits there.
+    record = '{"title":"a\u2028b\u0085c"}'
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        del request
+        return httpx2.Response(200, content=f"{record}\n".encode())
+
+    with Client("https://server", transport=httpx2.MockTransport(handler)) as client:
+        lines = list(client.export())
+
+    assert lines == [record]
+
+
+def test_a_viewer_frame_longer_than_httpx2s_cap_comes_back_whole() -> None:
+    payload = {"text": "x" * (1 << 20)}
+    frame = json_dumps({"type": "event", "kind": "Delta", "payload": payload})
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        del request
+        return httpx2.Response(200, content=f"data: {frame}\r\n\r\n".encode())
+
+    with (
+        Client("https://server", transport=httpx2.MockTransport(handler)) as client,
+        client.lines_stream(uuid.UUID(int=1)) as frames,
+    ):
+        [got] = list(frames)
+
+    assert isinstance(got, EventLine)
+    assert got.payload == payload
+
+
+def test_a_viewer_stream_its_owner_ended_reads_no_line_and_is_closed() -> None:
+    """Once ``end`` is set no read starts: the socket's number may already be reused."""
+    stream = _Shared(response=httpx2.Response(200, content=iter([b"data: {}\n\n"])))
+    stream.ended.set()
+
+    assert list(stream.lines()) == []
+    assert stream.response.is_closed
 
 
 def test_download_session_returns_the_streamed_lines_of_its_route() -> None:

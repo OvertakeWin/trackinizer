@@ -38,6 +38,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, cast
 from urllib.parse import quote
@@ -64,11 +65,20 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from treekle import from_plain, json_loads
 
 from trackinizer.server.access_policy import inquiry_read_filter
-from trackinizer.server.api._deps import get_assistant, get_store, tag_row
+from trackinizer.server.api._deps import (
+    get_assistant,
+    get_store,
+    hosts_follower,
+    tag_row,
+)
 from trackinizer.server.api._regex_guard import regex_failures_as_400
 from trackinizer.server.api._routes_shared import parse_fields
-from trackinizer.server.api.session_identity import request_principal, session_reader
-from trackinizer.server.audience import TranscriptPings
+from trackinizer.server.api.session_identity import (
+    change_pings,
+    request_principal,
+    still_signed_in,
+    transcript_reader,
+)
 from trackinizer.server.auth import AuthIdentity, current_user, require_role
 from trackinizer.server.notify import iter_sse_events, tx
 from trackinizer.server.regex_timeout import apply_regex_statement_timeout
@@ -308,7 +318,7 @@ async def web_search_sessions(
             vectors=_state(request).vector_search,
             mode=mode,
             limit=limit,
-            scope=feed_scope(
+            scope=await feed_scope(
                 request,
                 identity,
                 whose=whose or _searched_by_default(request, identity),
@@ -361,7 +371,7 @@ async def web_search_inquiries(
                 vectors=_state(request).vector_search,
                 policy=store.access_policy,
                 principal=await request_principal(request, identity),
-                sessions=session_reader(request, identity),
+                sessions=await transcript_reader(request, identity),
                 mode=mode,
                 kind=kind,
                 limit=limit,
@@ -597,7 +607,7 @@ async def web_get(
             *params,
         )
         if row is None:
-            raise HTTPException(status_code=404, detail="not found")
+            raise HTTPException(status_code=404, detail="Record not found")
         edges = await _grouped_edges(
             conn,
             target_id,
@@ -799,7 +809,7 @@ async def web_graph(
             node_rows: list[asyncpg.Record] = []
             edge_rows: list[asyncpg.Record] = []
     if wanted and not distances:
-        raise HTTPException(status_code=404, detail="focus not found")
+        raise HTTPException(status_code=404, detail="No matching records found.")
     nodes = [_graph_node(r) for r in node_rows]
     if distances:
         for node, row in zip(nodes, node_rows, strict=True):
@@ -817,10 +827,11 @@ async def web_subscribe(
     Forwards every ``NOTIFY_CHANNEL`` payload as ``{"id": "<uuid>"}``
     via :func:`iter_sse_events` -- shared with ``/api/change_log/stream``
     so both routes emit one wire shape. Gated at ``viewer`` like every
-    read route (see the Auth section of ``docs/design.md``). Every subscriber
-    sees every mutated id and the SPA decides what to fetch, except that a
+    read route (see the Auth section of ``docs/design.md``). A subscriber sees
+    the id of every mutated row it reads and the SPA decides what to fetch; a
     record written to a session's transcript is relayed only to a subscriber
-    who reads that session.
+    who reads that session. A named ``hosts`` event, its data ``t`` alone, says the
+    caller's own host list changed.
 
     Args:
       request: FastAPI request object for middleware access.
@@ -830,14 +841,12 @@ async def web_subscribe(
       stream: Server-sent events of mutated node ids.
 
     """
-    engine = _state(request).engine
     return StreamingResponse(
         iter_sse_events(
-            engine,
-            hears=TranscriptPings(
-                engine=engine,
-                reader=session_reader(request, identity),
-            ).hears,
+            _state(request).engine,
+            hears=(await change_pings(request, identity)).hears,
+            is_active=partial(still_signed_in, request, identity=identity),
+            hosts=hosts_follower(request, owner=identity.email),
         ),
         media_type="text/event-stream",
     )
@@ -910,7 +919,7 @@ async def web_subscribe_probe(
     )
 
 
-def feed_scope(
+async def feed_scope(
     request: Request,
     identity: Annotated[AuthIdentity, Depends(require_role("viewer"))],
     *,
@@ -958,7 +967,7 @@ def feed_scope(
         ),
         account=identity.email if whose == "mine" else "",
         asker=identity.email if whose == "campaigns" else "",
-        reader=session_reader(request, identity, hidden=hidden),
+        reader=await transcript_reader(request, identity, hidden=hidden),
     )
 
 
@@ -1605,7 +1614,7 @@ def _parse_query(q: str) -> list[tuple[str | None, str]]:
             field, _, rest = tok.partition(":")
             if field in {"title", "description"}:
                 if not rest:
-                    raise ValueError(f"empty value for field {field!r}")
+                    raise ValueError(f"Enter a search term after '{field}:'.")
                 out.append((field, rest))
                 continue
         out.append((None, tok))
@@ -1641,7 +1650,9 @@ def _build_term_clause(
             try:
                 re.compile(pattern)
             except re.error as exc:
-                raise ValueError(f"invalid regex for {query_field}: {exc}") from exc
+                raise ValueError(
+                    f"Check the regular expression for {query_field}.",
+                ) from exc
             params.append(pattern)
             ph = f"${len(params)}"
             clauses.append(f"{query_field} ~* {ph}")
@@ -1968,7 +1979,7 @@ async def _heavy_read_slot(store: Store) -> AsyncGenerator[None]:
     except TimeoutError as exc:
         raise HTTPException(
             status_code=503,
-            detail="server busy with concurrent heavy reads; retry shortly",
+            detail="The server is busy. Try again in a moment.",
             headers={"Retry-After": "2"},
         ) from exc
     try:

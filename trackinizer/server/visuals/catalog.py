@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 __all__ = [
+    "ARTIFACT_VISUAL",
     "RECORD_VISUAL",
     "Canvas",
     "ContextGraphVisual",
@@ -31,6 +32,9 @@ __all__ = [
 RECORD_VISUAL: Final = "trax.record"
 """A record's page as a tile of its own. A canvas holds one per record, so several
 stand at once, where every other visual type has one instance."""
+
+ARTIFACT_VISUAL: Final = "trax.artifact"
+"""An Artifact's content. It is the Artifact's record page, which shows it."""
 
 
 class ParameterDescription(BaseModel):
@@ -97,10 +101,12 @@ class VisualDescription(BaseModel):
 
 
 class VisualCatalogBody(BaseModel):
-    """Available visual types and the initial visual for a new canvas."""
+    """Available visual types, the initial visual for a new canvas, and its rules."""
 
     default_visual: str
     visuals: list[VisualDescription]
+    tabs_cross: bool
+    """Whether a tab moves between the canvas and its Chat (``Canvas.Config``)."""
 
 
 class Visual(Protocol):
@@ -394,7 +400,7 @@ class Canvas:
                 ContextGraphVisual.Config(),
                 TimelineVisual.Config(),
                 StaticVisual.Config(
-                    type="trax.artifact",
+                    type=ARTIFACT_VISUAL,
                     title="Artifact",
                     description="Read immutable shared Artifact content.",
                     requires=["record"],
@@ -419,6 +425,14 @@ class Canvas:
         default_visual: str = "trax.browse"
         """Visual type shown when a new canvas opens; it must need no record."""
 
+        tabs_cross: bool = False
+        """Whether a tab moves between the canvas and its Chat, by a drag or a move.
+
+        Off, each tree keeps the tabs made for it: Chat its chat, its agents and their
+        New Tabs; the canvas, pages and visuals. On, any tab but the canvas's own chat
+        goes into either.
+        """
+
     def __init__(self, config: Config) -> None:
         """Build the lightweight definitions and validate their identity."""
         self.visuals = [visual.make().describe() for visual in config.visuals]
@@ -431,6 +445,7 @@ class Canvas:
         if "record" in default.requires:
             raise ValueError("Default visual cannot require a record.")
         self.default_visual = config.default_visual
+        self.tabs_cross = config.tabs_cross
 
     def visual(self, visual_type: str) -> VisualDescription | None:
         """Return one registered description, or None when it is not registered."""
@@ -444,6 +459,7 @@ class Canvas:
         return VisualCatalogBody(
             default_visual=self.default_visual,
             visuals=self.visuals,
+            tabs_cross=self.tabs_cross,
         )
 
 

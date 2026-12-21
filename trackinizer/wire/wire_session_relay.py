@@ -93,6 +93,7 @@ __all__ = [
     "SESSION_PROCESS_PATH",
     "SESSION_PROCESS_WS_PATH",
     "STALE_PART",
+    "UP_WITHIN_SEC",
     "AgentProcess",
     "AgentState",
     "BackgroundJob",
@@ -117,7 +118,15 @@ __all__ = [
     "TeamMember",
     "ViewerFrame",
     "remote_flags_refused",
+    "start_failure",
 ]
+
+UP_WITHIN_SEC: Final = 600.0
+"""How long a start whose process said :class:`Hello` has before its agent comes up,
+saying what it does (a :class:`StateLine`): it restores the session, a long one's
+agents too, and builds its agent. The server gives such a start up after it; a client
+that waits on a start waits as long. Kubernetes gives a rollout as long before it
+counts it failed (``progressDeadlineSeconds``)."""
 
 SESSION_LINES_PATH: Final = "/api/sessions/{session_id}/lines"
 """``GET``: a viewer's stream, each frame a :data:`ViewerFrame`."""
@@ -333,9 +342,9 @@ class AgentProcess(BaseModel):
     daemon reported; empty otherwise."""
 
     failed: bool = False
-    """Whether it is ``detached`` as a failure: given up on before its ``Hello``, ended
-    while still starting, or reported by its daemon with an exit code other than 0,
-    or none. A person's stop is no failure."""
+    """Whether it is ``detached`` as a failure: given up on before its agent came up,
+    ended while still starting, or reported by its daemon with an exit code other than
+    0, or none. A person's stop is no failure."""
 
     version: str = ""
     """Its client's version, once it has said :class:`Hello`."""
@@ -347,6 +356,23 @@ class AgentProcess(BaseModel):
     """The end of its output, as its daemon reported it when it ended: answered by
     ``GET`` :data:`SESSION_PROCESS_PATH` to a writer of the session alone, and empty
     for anyone else and in every line a viewer reads."""
+
+
+# The agent's own ``Error:`` line says why it would not start, as sagent prints one; a
+# start that never ran said nothing, and its reason says why.
+def start_failure(failed: AgentProcess, output: str) -> str:
+    """Return why ``failed`` did not start: its last ``Error:`` line, else its reason.
+
+    Args:
+      failed: The process, detached.
+      output: The end of its output, as its daemon reported it; empty for none.
+
+    Returns:
+      why: One line, for the agent the server restarts and for whoever started it.
+
+    """
+    errors = [line for line in output.splitlines() if line.startswith("Error:")]
+    return errors[-1] if errors else failed.reason
 
 
 class EventLine(BaseModel):
@@ -470,8 +496,13 @@ class Command(BaseModel):
     message, which names no sender."""
 
 
+def _for_the_root(recipient: str) -> bool:
+    """Return whether a post is for the root agent alone: it names no recipient."""
+    return not recipient
+
+
 class NewInput(BaseModel):
-    """What a person posts for the session's root agent."""
+    """What a person posts for the session's root agent or one agent of it, or a stop for every agent."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -484,11 +515,32 @@ class NewInput(BaseModel):
     payload: JSON
     """That sagent message in the events' codec; for ``Command``, a :class:`Command`."""
 
+    recipient: str = Field(
+        default="",
+        pattern=r"^[A-Za-z0-9_-]{0,64}$",
+        exclude_if=_for_the_root,
+    )
+    """``all`` for a ``ModelHalt`` alone, as an app's Stop: every agent of the process
+    halts, and every call each runs is stopped. An agent's label, as sagent's team
+    names it, for a ``UserMessage`` alone: the person's line goes to that agent of the
+    process, under their name, as a line to the root does
+    (``know/op/client/process/codec.py``). Empty for the root's, and then left off the
+    wire, as a server older than the field refuses it."""
+
     @model_validator(mode="after")
     def _a_command_is_a_slash_line(self) -> Self:
         """Refuse a ``Command`` whose payload is not one slash line."""
         if self.kind == "Command":
             _ = Command.model_validate(self.payload)
+        return self
+
+    @model_validator(mode="after")
+    def _only_a_halt_is_for_all_and_a_line_for_one(self) -> Self:
+        """Refuse ``all`` on anything but a ``ModelHalt``, and a label on anything but a line."""
+        if self.recipient == "all" and self.kind != "ModelHalt":
+            raise ValueError("only a ModelHalt may be for all agents")
+        if self.recipient not in {"", "all"} and self.kind != "UserMessage":
+            raise ValueError("only a UserMessage may be for one agent")
         return self
 
 
@@ -515,8 +567,9 @@ class Input(BaseModel):
     payload: JSON
     recipient: str = ""
     """The agent it is for, by its label in the session; empty for the root. A
-    ``ModelHalt`` for ``all`` halts every agent of the process: the server's, when the
-    deployment's agent policy asks it to."""
+    ``ModelHalt`` for ``all`` halts every agent of the process and stops every call
+    each runs: the server's, when the deployment's agent policy asks it to, or an
+    app's Stop."""
 
     booked: MessageKind | None = None
     """How the sending agent's team booked it; ``None`` for a person's input."""

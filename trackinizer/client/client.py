@@ -37,13 +37,23 @@ operation. Either way the raw httpx2 exception never escapes the
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Literal, NamedTuple, Self, cast
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    NamedTuple,
+    Protocol,
+    Self,
+    cast,
+    runtime_checkable,
+)
 from urllib.parse import quote, urlparse
 
 import ipaddress
 import json
 import logging
+import socket
 import threading
 import time
 import uuid
@@ -85,6 +95,7 @@ if TYPE_CHECKING:
         wire_job,
         wire_metrics,
         wire_metrics_query,
+        wire_science_chat,
         wire_session_ir,
         wire_session_relay,
         wire_sessions,
@@ -93,6 +104,7 @@ if TYPE_CHECKING:
         wire_variables,
     )
     from trackinizer.wire.filters import Filter
+    from trackinizer.wire.json_types import JSON
     from trackinizer.wire.wire_capture import CaptureImage
     from trackinizer.wire.wire_code import CodeSnapshot, CodeSnapshotHead
     from trackinizer.wire.wire_daemon import (
@@ -182,6 +194,8 @@ else:
     wire_variables = lazy_import("trackinizer.wire.wire_variables")
     # Same lazy-bind for ``wire_capture``: only ``capture_canvas`` touches it.
     wire_capture = lazy_import("trackinizer.wire.wire_capture")
+    # Same lazy-bind for ``wire_science_chat``: only ``share_chat`` touches it.
+    wire_science_chat = lazy_import("trackinizer.wire.wire_science_chat")
     # Same lazy-bind for ``wire_code``: only the code-store methods touch it.
     wire_code = lazy_import("trackinizer.wire.wire_code")
     # Same lazy-bind for ``wire_job``: only the ``job_*`` methods touch it.
@@ -737,7 +751,11 @@ class Client:
         """Yield each non-empty line ``GET path`` answers, as it arrives."""
         self._check_route("GET", path)
         try:
-            with self._http.stream("GET", path, params=params) as response:
+            with self._http.stream(
+                "GET",  # pragma: no mutate[case-insensitive] -- Methods are uppercased.
+                path,
+                params=params,
+            ) as response:
                 if response.status_code >= 400:
                     _ = response.read()
                     raise ClientError(
@@ -745,7 +763,7 @@ class Client:
                         f"{_truncate(response.text)}",
                         status_code=response.status_code,
                     )
-                yield from (line for line in response.iter_lines() if line)
+                yield from (line for line in _lines(response) if line)
         except httpx2.TransportError as err:
             raise ClientError(f"GET {path} failed: {err}") from err
 
@@ -1221,7 +1239,7 @@ class Client:
 
         """
         base = f"/api/edges/{from_id}/{edge_kind}/{to_id}"
-        for field, value in (
+        for annotation, value in (
             ("priority", priority),
             ("note", note),
             ("valence", valence),
@@ -1230,7 +1248,7 @@ class Client:
             if isinstance(value, Absent):
                 continue
             sent = list(value) if isinstance(value, (list, tuple)) else value
-            self.put(f"{base}/{field}", body={"value": sent, "actor": actor})
+            self.put(f"{base}/{annotation}", body={"value": sent, "actor": actor})
 
     def remove_edge(
         self,
@@ -1940,6 +1958,7 @@ class Client:
         from_label: str = "",
         booked: wire_sessions.MessageKind | None = None,
         key: uuid.UUID | None = None,
+        extra: JSON | None = None,
     ) -> list[uuid.UUID]:
         """Send ``text`` to one agent of a session: ``label#412``, as AgentSend names it.
 
@@ -1953,6 +1972,9 @@ class Client:
           booked: How the sending agent's team booked it.
           key: The ``Idempotency-Key``: a send repeated under it is sent once and
             answered as the first was; a fresh one when ``None``.
+          extra: What a Chat line's ``extra`` holds: the canvas it comes from, which
+            the agent's canvas tools then act on, and app threads' action tokens;
+            the process is handed them from the session's own account alone.
 
         Returns:
           delivered: The session's id when it took the message; empty when nothing
@@ -1970,7 +1992,12 @@ class Client:
         )
         return self._posted_message(
             wire_sessions.SendMessage.model_validate(
-                {"to": to, "text": text, **sender},
+                {
+                    "to": to,
+                    "text": text,
+                    **sender,
+                    **({} if extra is None else {"extra": extra}),
+                },
             ),
             key=key,
         )
@@ -2179,6 +2206,33 @@ class Client:
             body={"revision": 0, "operation": {"kind": "chat", "hidden": hidden}},
         )
         return dict(_require_mapping(windowed, where))
+
+    def share_chat(
+        self,
+        conversation_id: uuid.UUID,
+        email: str,
+        *,
+        writes: bool,
+    ) -> list[str]:
+        """Share a chat this key's account began with ``email``, who writes if ``writes``.
+
+        Only a service account's own key shares by key; any other is refused 403.
+
+        Args:
+          conversation_id: The chat.
+          email: The person.
+          writes: Whether they post into the chat; False reads only.
+
+        Returns:
+          shared_with: The chat's shares after, oldest first.
+
+        """
+        where = wire_science_chat.CHAT_SHARE_PATH.format(
+            conversation_id=conversation_id,
+            email=email,
+        )
+        answer = self._request("PUT", where, params={"writes": writes})
+        return [str(each) for each in _require_list(answer, where)]
 
     def capture_canvas(self, canvas_id: uuid.UUID) -> CaptureImage:
         """Ask the canvas owner's open page for a picture of the canvas.
@@ -2648,24 +2702,35 @@ class Client:
         """
         where = wire_session_relay.SESSION_LINES_PATH.format(session_id=session_id)
         self._check_route("GET", where)
+        request = self._http.build_request(
+            "GET",  # pragma: no mutate[case-insensitive] -- Methods are uppercased.
+            where,
+            # The read outlasts the server's keep-alive, or a quiet session would end it.
+            timeout=2.5 * wire_session_relay.LINES_PING_SEC,
+            # Never pooled: ``_Shared.end`` shuts its socket down, which broke whatever
+            # request took the connection next once the stream was read to its end.
+            headers={"Connection": "close"},
+        )
         try:
-            with self._http.stream(
-                "GET",  # pragma: no mutate[case-insensitive] -- Methods are uppercased.
-                where,
-                # The read outlasts the server's keep-alive, or a quiet session
-                # would end it.
-                timeout=2.5 * wire_session_relay.LINES_PING_SEC,
-            ) as response:
-                if response.status_code >= 400:
-                    _ = response.read()
-                    raise ClientError(
-                        f"GET {where} -> {response.status_code}: "
-                        f"{_truncate(response.text)}",
-                        status_code=response.status_code,
-                    )
-                yield _line_frames(response, where=where)
+            # Not ``stream()``, whose exit closes the response at once, under a read
+            # another thread may be in: ``_Shared.end`` closes it.
+            stream = _Shared(response=self._http.send(request, stream=True))
         except httpx2.TransportError as err:
             raise ClientError(f"GET {where} failed: {err}") from err
+        try:
+            response = stream.response
+            if response.status_code >= 400:
+                _ = response.read()
+                raise ClientError(
+                    f"GET {where} -> {response.status_code}: "
+                    f"{_truncate(response.text)}",
+                    status_code=response.status_code,
+                )
+            yield _line_frames(stream, where=where)
+        except httpx2.TransportError as err:
+            raise ClientError(f"GET {where} failed: {err}") from err
+        finally:
+            stream.end()
 
     def wait_session(
         self,
@@ -3324,7 +3389,7 @@ class Client:
                 )
                 if attempt == retry_attempts - 1:
                     raise ClientError(f"{method} {path} failed: {err}") from err
-                time.sleep(0.1 * (3.0 ** int(attempt)))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+                time.sleep(0.1 * (3.0**attempt))
                 continue
             # Every other transport failure -- connect and write failures, a proxy
             # or protocol refusal -- is wrapped but not retried: a write may
@@ -3345,7 +3410,7 @@ class Client:
                 response.status_code in (500, 502, 503, 504)
                 and attempt < retry_attempts - 1
             ):
-                time.sleep(0.1 * (3.0 ** int(attempt)))  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+                time.sleep(0.1 * (3.0**attempt))
                 continue
             break
         else:
@@ -3472,15 +3537,117 @@ def _error_code(response: httpx2.Response) -> str:
     return code if isinstance(code, str) else ""
 
 
-def _line_frames(response: httpx2.Response, *, where: str) -> Iterator[ViewerFrame]:
+@dataclass(slots=True, kw_only=True)
+class _Shared:
+    """A response two threads share: a reader reads it, its owner ends it.
+
+    A socket closed under another thread's read frees its number to the next one
+    opened: glibc's netlink socket took it in production, and every name lookup after
+    hung. So whichever of the two is last out of a read closes the socket, and no read
+    starts once the owner ended the stream. The owner never waits on a read: one its
+    wake missed returns only at the read timeout, which each keep-alive restarts.
+    """
+
+    response: httpx2.Response
+    reading: threading.Lock = field(default_factory=threading.Lock)
+    """Held by the reader while it is in a read."""
+
+    ended: threading.Event = field(default_factory=threading.Event)
+    """Set once the owner ended the stream."""
+
+    # Marked ended first, so the read the wake breaks reads as the end it is, not a
+    # failure. The wake reaches the stream's own socket alone: it is never pooled
+    # (``Connection: close``), so no other request holds it.
+    def end(self) -> None:
+        """Close the stream now if no read is in it; else wake the read, which closes it."""
+        self.ended.set()
+        if self.reading.acquire(blocking=False):
+            try:
+                self.response.close()
+            finally:
+                self.reading.release()
+        else:
+            _wake_reader(self.response)
+
+    # A line at a time, a keep-alive's included: a read the wake missed then ends at
+    # the next keep-alive, where one frame's read went on past every keep-alive.
+    def lines(self) -> Iterator[str]:
+        """Yield the stream's lines, each read under ``reading``, until it ends.
+
+        Yields:
+          line: Each line of the stream, a keep-alive's included.
+
+        """
+        lines = _lines(self.response)
+        while True:
+            with self.reading:
+                line = None if self.ended.is_set() else self._next(lines)
+                if self.ended.is_set():
+                    self.response.close()
+            if line is None:
+                return
+            yield line
+
+    # The wake breaks the read it ends: a half-read chunk, or over TLS ``Broken pipe``,
+    # as the gateway logged for each stream it stopped watching.
+    def _next(self, lines: Iterator[str]) -> str | None:
+        """Return the next line; ``None`` at the end, or the end its owner asked for."""
+        try:
+            return next(lines, None)
+        except httpx2.TransportError:
+            if self.ended.is_set():
+                return None
+            raise
+
+
+def _line_frames(stream: _Shared, *, where: str) -> Iterator[ViewerFrame]:
+    """Yield the stream's frames until it ends; close it if its owner ended it mid-read."""
     frames = pydantic.TypeAdapter(wire_session_relay.ViewerFrame)
     try:
-        for data in _sse_data(response.iter_lines()):
+        for data in _sse_data(stream.lines()):
             yield frames.validate_json(data)
     except httpx2.TransportError as error:
         raise ClientError(f"GET {where} failed: {error}") from error
     except pydantic.ValidationError as error:
         raise ClientError(f"{where} returned a malformed payload: {error}") from error
+
+
+@runtime_checkable
+class _NetworkStream(Protocol):
+    """The part of an httpcore network stream that names its socket."""
+
+    def get_extra_info(self, info: str) -> object:
+        """Return the stream's ``info``, such as its ``socket``."""
+        ...
+
+
+# Closing a socket does not wake a recv another thread is blocked in: a reader on a
+# worker thread waited out the 62.5 s read timeout, and its owner with it, joining
+# that reader. A shutdown wakes it with the end of the stream; a socket the stream
+# closed already refuses one.
+def _wake_reader(response: httpx2.Response) -> None:
+    """Shut down the socket under ``response`` so a read blocked on it returns."""
+    stream = response.extensions.get("network_stream")
+    sock = (
+        stream.get_extra_info("socket") if isinstance(stream, _NetworkStream) else None
+    )
+    if isinstance(sock, socket.socket):
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+
+# Not ``response.iter_lines()``: httpx2 2.18 caps a line at 1 MiB, and one record is
+# a line however long it is, so the nightly export failed (2026-12-17). Nor does it
+# split where ``str.splitlines`` would: the server writes JSON with ``ensure_ascii``
+# off, so a record's U+2028 or U+0085 arrives raw, and only ``\n`` ends a line.
+def _lines(response: httpx2.Response) -> Iterator[str]:
+    r"""Yield each line of ``response`` as it arrives, without its ``\n`` or ``\r\n``."""
+    pending = ""
+    for text in response.iter_text():
+        *done, pending = (pending + text).split("\n")
+        yield from (line.removesuffix("\r") for line in done)
+    if pending:
+        yield pending.removesuffix("\r")
 
 
 def _sse_data(lines: Iterator[str]) -> Iterator[str]:

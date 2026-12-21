@@ -10,6 +10,7 @@ records route reads.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, TypedDict, cast
 from unittest.mock import AsyncMock, Mock, call
@@ -24,6 +25,7 @@ import httpx2
 import pytest
 
 from trackinizer.sagent.journal.types import (
+    AgentMessage,
     SessionContext,
     SessionRecord,
     Thinking,
@@ -46,6 +48,7 @@ from trackinizer.server.store.session_ir import (
     AppendedPart,
     PartFile,
     RecentSessionTurn,
+    SessionHistory,
     SessionManifest,
     StalePartError,
 )
@@ -83,6 +86,10 @@ class _Body(TypedDict):
     text: str
 
 
+class _Named(TypedDict):
+    names: dict[str, str]
+
+
 class _BodyPage(TypedDict):
     records: list[_Body]
 
@@ -93,6 +100,16 @@ class _Part(TypedDict):
 
 class _Parts(TypedDict):
     parts: list[_Part]
+
+
+class _At(TypedDict):
+    part: int
+    idx: int
+
+
+class _History(TypedDict):
+    parts: list[_Page]
+    before: _At | None
 
 
 _CIPHERTEXT = "gAAAAABqPBiCY9-vjMraAiiOTNS8xKmaodTJ4D2l6XR2pMszVFyz"
@@ -222,7 +239,7 @@ class TestReadParts:
         response = client.get(f"/api/sessions/{asked}/parts")
 
         assert response.status_code == 404
-        assert response.json() == {"detail": f"unknown session {asked}"}
+        assert response.json() == {"detail": f"Session {asked} not found"}
         read.assert_awaited_once_with(asked)
 
 
@@ -666,6 +683,125 @@ class TestRecentTurns:
         response = client.get(f"/api/sessions/{uuid.uuid4()}/turns?limit={limit}")
 
         assert response.status_code == 400
+        read.assert_not_awaited()
+
+
+class TestHistory:
+    def test_returns_each_parts_records_and_where_the_page_before_ends(
+        self,
+        route_client: tuple[TestClient, Store, FakeEngine],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, store, _engine = route_client
+        session_id = uuid.uuid4()
+        monkeypatch.setattr(
+            store,
+            "get_inquiry",
+            AsyncMock(
+                return_value=AgentSession(
+                    cli="sagent",
+                    audience="open",
+                    opened_by_api_key_id=TEST_API_KEY_ID,
+                ),
+            ),
+        )
+        read = AsyncMock(
+            return_value=SessionHistory(
+                rows=(_row(3), replace(_row(0), part=1), replace(_row(2), part=1)),
+                before=(0, 3),
+            ),
+        )
+        monkeypatch.setattr(store, "read_session_history", read)
+
+        response = client.get(
+            f"/api/sessions/{session_id}/history?of=tasks&before_part=1&before_idx=9"
+            "&limit=2",
+        )
+
+        assert response.status_code == 200, response.text
+        body = from_plain(response.json(), _History)
+        assert [
+            (part["part"], [record["idx"] for record in part["records"]])
+            for part in body["parts"]
+        ] == [(0, [3]), (1, [0, 2])]
+        assert body["before"] == {"part": 0, "idx": 3}
+        read.assert_awaited_once_with(session_id, of="tasks", before=(1, 9), limit=2)
+
+    def test_the_oldest_page_names_no_page_before_it(
+        self,
+        route_client: tuple[TestClient, Store, FakeEngine],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, store, _engine = route_client
+        session_id = uuid.uuid4()
+        monkeypatch.setattr(
+            store,
+            "get_inquiry",
+            AsyncMock(
+                return_value=AgentSession(
+                    cli="sagent",
+                    audience="open",
+                    opened_by_api_key_id=TEST_API_KEY_ID,
+                ),
+            ),
+        )
+        read = AsyncMock(return_value=SessionHistory(rows=(), before=None))
+        monkeypatch.setattr(store, "read_session_history", read)
+
+        response = client.get(f"/api/sessions/{session_id}/history?of=lines")
+
+        assert response.status_code == 200, response.text
+        assert response.json() == {"parts": [], "before": None}
+        read.assert_awaited_once_with(session_id, of="lines", before=None, limit=30)
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "of=lines&limit=0",
+            "of=lines&limit=101",
+            "of=lines&before_part=0",
+            "of=lines&before_idx=4",
+        ],
+    )
+    def test_rejects_a_bad_window(
+        self,
+        route_client: tuple[TestClient, Store, FakeEngine],
+        monkeypatch: pytest.MonkeyPatch,
+        query: str,
+    ) -> None:
+        """A limit out of range, or half a cursor, fails before any query runs."""
+        client, store, _engine = route_client
+        monkeypatch.setattr(
+            store,
+            "get_inquiry",
+            AsyncMock(
+                return_value=AgentSession(
+                    cli="sagent",
+                    audience="open",
+                    opened_by_api_key_id=TEST_API_KEY_ID,
+                ),
+            ),
+        )
+        read = AsyncMock(return_value=SessionHistory(rows=(), before=None))
+        monkeypatch.setattr(store, "read_session_history", read)
+
+        response = client.get(f"/api/sessions/{uuid.uuid4()}/history?{query}")
+
+        assert response.status_code == 400
+        read.assert_not_awaited()
+
+    def test_names_only_what_it_reads(
+        self,
+        route_client: tuple[TestClient, Store, FakeEngine],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        client, store, _engine = route_client
+        read = AsyncMock(return_value=SessionHistory(rows=(), before=None))
+        monkeypatch.setattr(store, "read_session_history", read)
+
+        response = client.get(f"/api/sessions/{uuid.uuid4()}/history?of=everything")
+
+        assert response.status_code == 422
         read.assert_not_awaited()
 
 
@@ -1336,6 +1472,161 @@ async def test_each_stored_record_is_pushed_to_open_viewers_once(
     pushed = [await asyncio.wait_for(anext(viewer), 1) for _ in stored]
     assert pushed == [RecordLine(part=0, record=record) for record in stored]
     await viewer.aclose()
+
+
+# The stamps each line names its person by, as Chat reads them (`chat/kinds.ts`): its
+# author, a runner's delivery, an old chat's sender, a refused line's and a command's.
+_STAMPED: Final = (
+    UserMessage(content="a", extra={"author": "Test-User@Example.com"}),
+    UserMessage(content="b", extra={"$inbound": {"source": TEST_USER_EMAIL}}),
+    AgentMessage(content="c", sender=TEST_USER_EMAIL),
+    UserMessage(content="d", extra={"$delivery": {"source": TEST_USER_EMAIL}}),
+    UserMessage(content="e", extra={"$command": {"source": TEST_USER_EMAIL}}),
+    AgentMessage(content="f", sender="sid@x", extra={"author": "sid@x"}),
+    AgentMessage(content="g", sender="lead-2"),
+    UserMessage(content="h", extra={"author": 5}),
+)
+
+
+def test_a_page_asks_once_for_the_people_its_stamps_name_and_maps_each_back(
+    route_client: tuple[TestClient, Store, FakeEngine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The route's part: which emails it asks of, in one lookup, and whose name each
+    record carries. Who may be named is ``member_names``' own test.
+    """
+    client, store, _engine = route_client
+    session_id = uuid.uuid4()
+    monkeypatch.setattr(
+        store,
+        "get_inquiry",
+        AsyncMock(
+            return_value=AgentSession(
+                cli="sagent",
+                audience="open",
+                opened_by_api_key_id=TEST_API_KEY_ID,
+            ),
+        ),
+    )
+    stamped = (
+        *_STAMPED,
+        UserMessage(content="i", extra={"$inbound": "not a stamp"}),
+        UserMessage(content="j", extra={"author": ""}),
+    )
+    rows = [_row(idx, record) for idx, record in enumerate(stamped)]
+    monkeypatch.setattr(store, "read_session_records", AsyncMock(return_value=rows))
+    names = AsyncMock(return_value={TEST_USER_EMAIL: "Tess", "sid@x": "Sid"})
+    monkeypatch.setattr(session_ir_routes, "member_names", names)
+
+    read = client.get(f"/api/sessions/{session_id}/records?part=0")
+    asked = names.await_args_list
+    names.reset_mock()
+    monkeypatch.setattr(
+        store,
+        "read_session_records",
+        AsyncMock(return_value=[_row(0), _row(1)]),
+    )
+    plain = client.get(f"/api/sessions/{session_id}/records?part=0")
+
+    assert read.status_code == 200, read.text
+    assert [call.kwargs["emails"] for call in asked] == [
+        {"Test-User@Example.com", TEST_USER_EMAIL, "sid@x", "lead-2"},
+    ]
+    assert asked[0].kwargs["session_id"] == session_id
+    served = ReadRecordsResponse.model_validate(read.json()).records
+    assert [record.names for record in served] == [
+        {"Test-User@Example.com": "Tess"},
+        *[{TEST_USER_EMAIL: "Tess"}] * 4,
+        {"sid@x": "Sid"},
+        {},
+        {},
+        {},
+        {},
+    ]
+    assert names.call_args is None
+    assert plain.status_code == 200, plain.text
+    assert all(
+        not record.names
+        for record in ReadRecordsResponse.model_validate(plain.json()).records
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "senders"),
+    [
+        ({"sender": "a@x", "extra": {"author": "b@x"}}, {"a@x", "b@x"}),
+        ({"sender": "f@x"}, {"f@x"}),
+        ({"extra": {"$inbound": {"source": "c@x"}}}, {"c@x"}),
+        ({"extra": {"$delivery": {"source": "d@x"}}}, {"d@x"}),
+        ({"extra": {"$command": {"source": "e@x"}}}, {"e@x"}),
+        ({"extra": {"$inbound": None, "author": None}}, set[str]()),
+        ({"sender": "", "extra": {"author": ""}}, set[str]()),
+        ({"sender": 5}, set[str]()),
+        ({"extra": {"$command": {"source": 5}}}, set[str]()),
+        ({}, set[str]()),
+    ],
+)
+def test_a_record_names_the_people_its_stamps_hold(
+    payload: dict[str, object],
+    senders: set[str],
+) -> None:
+    assert session_ir_routes._senders(immutable(payload)) == senders
+
+
+@pytest.mark.db_pglite
+@pytest.mark.asyncio(loop_scope="session")
+async def test_a_line_names_its_person_only_when_they_read_the_session(
+    pglite_route_client: tuple[httpx2.AsyncClient, Store],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read, pushed and downloaded, each record names those of its stamps who read it.
+
+    The session is the test user's, which Sid, on an ``individual`` server, does not
+    read: a writer who stamps his email learns no name. An agent's label and a stamp
+    that is no string name no one.
+    """
+    client, store = pglite_route_client
+    relay = SessionRelay()
+    patch_state(monkeypatch, "session_relay", relay)
+    session_id = await _sagent_session(store)
+    async with store.engine.acquire() as conn:
+        for email, name in ((TEST_USER_EMAIL, "Tess Tester"), ("sid@x", "Sid")):
+            await conn.execute(
+                "INSERT INTO users (id, email, name, role, status) "
+                "VALUES ($1, $2, $3, 'writer', 'active')",
+                uuid.uuid4(),
+                email,
+                name,
+            )
+    viewer = relay.lines(session_id, allowed=AsyncMock(return_value=True))
+    assert isinstance(await anext(viewer), Opened)
+    rows = [_row(idx, record) for idx, record in enumerate(_STAMPED)]
+    body = _sagent_body(records=len(rows), ir_id=uuid.uuid4())
+    body["records"] = [RecordBody.of(row).model_dump(mode="json") for row in rows]
+
+    appended = await client.post(f"/api/sessions/{session_id}/records", json=body)
+    read = await client.get(f"/api/sessions/{session_id}/records", params={"part": 0})
+    pushed = [await asyncio.wait_for(anext(viewer), 1) for _ in rows]
+    downloaded = await client.get(f"/api/sessions/{session_id}/download")
+    await viewer.aclose()
+
+    assert appended.status_code == 200, appended.text
+    tess = {"Test-User@Example.com": "Tess Tester"}
+    named: list[dict[str, str]] = [
+        tess,
+        *[{TEST_USER_EMAIL: "Tess Tester"}] * 4,
+        {},
+        {},
+        {},
+    ]
+    assert [
+        r.names for r in ReadRecordsResponse.model_validate(read.json()).records
+    ] == named
+    records = [line.record for line in pushed if isinstance(line, RecordLine)]
+    assert [record.names for record in records] == named
+    assert [
+        json_loads(line, _Named)["names"] for line in downloaded.text.splitlines()[1:]
+    ] == named
 
 
 if __name__ == "__main__":

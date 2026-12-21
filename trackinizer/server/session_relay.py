@@ -34,7 +34,9 @@ Who holds a session is decided by each process's :class:`Hello`:
   session's process is ``starting`` or ``attached``, and attaches as a process a person
   started once it is ``detached``;
 - a ``Hello`` naming the session's own process after it was stopped or ended is closed
-  with ``CLOSE_ENDED``: it has nothing left to serve.
+  with ``CLOSE_ENDED``: it has nothing left to serve. So is one naming another process
+  from the key a start minted for it once the session's process is ``detached``: a
+  later start replaced it, which stopped it.
 
 A start is not lost. A wait asks whether its caller is still there just before it
 takes a start, so a daemon that died while its wait was held takes none, and the next
@@ -42,7 +44,8 @@ wait on that host does. A start taken is still lost if its answer is, or its dae
 dies before running it: the route then has :meth:`SessionRelay.give_up` detach it as
 ``not started`` once it has had its time, and it is never offered again. A start no
 daemon takes, its host's daemon away, is given up on the same way once it has had
-its own time, as ``its host did not take it``.
+its own time, as ``its host did not take it``; one that said ``Hello`` and whose
+agent did not come up in :data:`UP_WITHIN_SEC`, as ``its agent did not come up``.
 
 Typical usage example:
 
@@ -92,6 +95,7 @@ from trackinizer.wire.wire_session_relay import (
     Opened,
     ProcessFrame,
     ProcessLine,
+    ProcessSpec,
     RecordLine,
     ServeSession,
     Setting,
@@ -105,7 +109,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     from trackinizer.wire.wire_session_ir import RecordBody
-    from trackinizer.wire.wire_session_relay import NewInput, ProcessEnded, ProcessSpec
+    from trackinizer.wire.wire_session_relay import NewInput, ProcessEnded
     from trackinizer.wire.wire_sessions import MessageKind
 
 
@@ -113,9 +117,11 @@ __all__ = [
     "BAD_FRAME",
     "NOT_STARTED",
     "NOT_TAKEN",
+    "NOT_UP",
     "Allowed",
     "Attached",
     "Dropped",
+    "Fallback",
     "HostRevokedError",
     "InputRefusedError",
     "NotLiveError",
@@ -136,6 +142,10 @@ detached."""
 NOT_TAKEN: Final = "its host did not take it"
 """Why a start no daemon took in its time is detached: its host's daemon is away."""
 
+NOT_UP: Final = "its agent did not come up"
+"""Why a start whose process said ``Hello`` and never what its agent does is detached:
+it hung restoring or building its agent."""
+
 type Allowed = Callable[[], Awaitable[bool]]
 """Asks again the whole rule that let a viewer's stream or a process's socket open:
 whether it still holds."""
@@ -149,9 +159,19 @@ type Attached = Callable[[], Awaitable[None]]
 such as telling the reaper the session is alive: a socket the relay refuses does
 none of it."""
 
+type Fallback = Callable[[AgentProcess, str], None]
+"""What runs, once, when a start fails before its agent comes up: given up on, or
+reported ended by its daemon. It is told the process, detached, and the end of its
+output."""
+
 
 async def _nothing() -> None:
     """Do nothing while a socket is attached."""
+
+
+def _no_host(host_id: UUID) -> None:
+    """Tell no one of a host's runs changing."""
+    del host_id
 
 
 _PROCESS_FRAMES: Final = pydantic.TypeAdapter[ProcessFrame](ProcessFrame)
@@ -216,11 +236,13 @@ class SessionRelay:
       viewer_bytes: The most bytes of lines a viewer may fall behind; past it, it is
         closed, and opens again: 8 MiB, four frames. Counted by lines alone, a
         viewer that reads nothing held 1024 frames (2 GiB) of the session's.
-      held_inputs: The most inputs held for a process that is still starting.
+      held_inputs: The most inputs held for a start whose agent is still to come up.
       input_bytes: The most bytes of a session's inputs its process has not been sent
         yet, held while it starts or waiting on its socket, each at most one frame:
         8 MiB, four frames, room for a few lines with a file each, sent while an agent
         starts or works. Counted by inputs alone, 256 frames (512 MiB) could wait.
+      runs_changed: Told the host whose runs (:meth:`processes`) a process moved in or
+        out of, or whose state moved: its owner's host list reads differently.
 
     """
 
@@ -232,7 +254,9 @@ class SessionRelay:
         viewer_bytes: int = 4 * MAX_FRAME_BYTES,
         held_inputs: int = 256,
         input_bytes: int = 4 * MAX_FRAME_BYTES,
+        runs_changed: Callable[[UUID], None] = _no_host,
     ) -> None:
+        self._runs_changed = runs_changed
         self._kept_bytes = kept_bytes
         self._viewer_lag = viewer_lag
         self._viewer_bytes = viewer_bytes
@@ -255,6 +279,7 @@ class SessionRelay:
         allowed: Allowed,
         key: UUID | None = None,
         attached: Attached = _nothing,
+        minted: bool = False,
     ) -> None:
         """Serve an agent process's socket until it closes, however it closes.
 
@@ -272,10 +297,12 @@ class SessionRelay:
           attached: What runs while the socket is the session's process's: started
             once the relay has taken it, cancelled as it ends; a socket refused never
             starts it.
+          minted: Whether it opened its socket with the key a start minted for it,
+            which serves only as that start: once another replaced it, never again.
 
         """
         live = self._sessions.setdefault(session_id, _Session())
-        refused = _refusal(live.process, hello)
+        refused = _refusal(live.process, hello, minted=minted)
         if refused is not None:
             _logger.info(
                 "process refused: session=%s process=%s code=%d",
@@ -319,11 +346,16 @@ class SessionRelay:
                     exc_info=lived,
                 )
             if live.connection is connection:
-                self._detach(
-                    session_id,
-                    live,
-                    reason="exited" if read == _NORMAL_CLOSURE else "disconnected",
-                )
+                # One still to come up is starting again, not ended: its daemon's
+                # report, or its give-up, says how it ends, in either order.
+                if live.coming_up is not None:
+                    self._unsocketed(live)
+                else:
+                    self._detach(
+                        session_id,
+                        live,
+                        reason="exited" if read == _NORMAL_CLOSURE else "disconnected",
+                    )
             ending = connection.ended.result() if connection.ended.done() else None
             await (socket.close() if ending is None else socket.close(*ending))
 
@@ -430,9 +462,11 @@ class SessionRelay:
     ) -> UUID:
         """Send ``new`` to the agent process serving ``session_id``.
 
-        Passed to the process while its socket is open, and held while it is still
-        starting, up to ``held_inputs``; either way, up to ``input_bytes`` of inputs
-        not sent yet. It is never sent twice.
+        Passed to the process while its socket is open, and held while a start's agent
+        is still to come up, up to ``held_inputs``, whether its socket is open or not:
+        a client that says ``Hello`` before it builds its agent may never build it.
+        Either way, up to ``input_bytes`` of inputs not sent yet. It is never sent
+        twice. Held for a start that fails, it is held for the next start.
 
         Args:
           session_id: The session whose agent the input is for.
@@ -449,7 +483,7 @@ class SessionRelay:
           NotLiveError: No agent process serves the session.
           InputRefusedError: The input is larger than a frame, which the process
             would not read; or with it the inputs not sent yet would pass
-            ``input_bytes``, or a starting process's pass ``held_inputs``.
+            ``input_bytes``, or those held for a start pass ``held_inputs``.
 
         """
         sent = Input(
@@ -460,25 +494,24 @@ class SessionRelay:
             recipient=recipient,
             booked=booked,
         )
-        text = sent.model_dump_json()
-        unsent = _Unsent(text=text, size=len(text.encode()))
+        unsent = _unsent(sent)
         if unsent.size > MAX_FRAME_BYTES:
             raise InputRefusedError(
-                f"an input is at most {MAX_FRAME_BYTES} bytes; this one is "
-                f"{unsent.size}",
+                f"This message is {unsent.size:,} bytes. "
+                f"Reduce it to {MAX_FRAME_BYTES:,} bytes or less.",
             )
         live = self._sessions.get(session_id)
-        if live is not None and live.connection is not None:
+        if live is not None and live.connection is not None and live.coming_up is None:
             self._admit(live.connection.unsent, unsent)
             live.connection.unsent += unsent.size
             live.connection.outbox.put_nowait(unsent)
             return sent.id
-        if live is None or live.process is None or live.process.state != "starting":
+        if live is None or live.coming_up is None:
             raise NotLiveError(f"no agent process serves session {session_id}")
         if len(live.held) >= self._held_inputs:
             raise InputRefusedError(
-                f"the agent is starting and holds {len(live.held)} inputs already; "
-                "send this once it has started",
+                f"The queue is full ({len(live.held)} pending). "
+                "Try again when the agent starts.",
             )
         self._admit(sum(held.size for held in live.held), unsent)
         live.held.append(unsent)
@@ -495,8 +528,13 @@ class SessionRelay:
         token: str,
         remote: bool,
         watcher: bool,
+        fallback: Fallback | None = None,
+        told: Input | None = None,
     ) -> AgentProcess:
         """Make a session's process ``starting``, and offer it to its host's daemon.
+
+        Lines a person sent while an earlier start failed to come up are held for this
+        one, after ``told``.
 
         Args:
           session_id: The session to serve.
@@ -509,6 +547,10 @@ class SessionRelay:
             offer says, so a daemon that confines nothing refuses it.
           watcher: Whether the person's ``watcher`` setting is on, which the offer
             says.
+          fallback: What runs if this start fails before its agent comes up; ``None``
+            for nothing.
+          told: What the server tells its agent first, once it comes up; this start's
+            alone, never held for another.
 
         Returns:
           process: The new process, ``starting``; the one already ``starting`` or
@@ -527,9 +569,16 @@ class SessionRelay:
             watcher=watcher,
         )
         live.offer = offer
+        live.spec = spec
+        live.coming_up = process_id
+        live.fallback = fallback
         live.host_id = host_id
         live.remote = remote
-        live.held.clear()
+        live.held = [
+            *([] if told is None else [_unsent(told, carried=False)]),
+            *live.carried,
+        ]
+        live.carried = []
         live.output = ""
         self._offers.setdefault(host_id, deque()).append(offer)
         process = AgentProcess(
@@ -559,6 +608,35 @@ class SessionRelay:
         live = self._sessions.get(session_id)
         connection = None if live is None else live.connection
         return None if connection is None else connection.key
+
+    def spec(self, session_id: UUID) -> ProcessSpec | None:
+        """Return the start, as asked, of the session's process, or of the last that ran.
+
+        Args:
+          session_id: The session.
+
+        Returns:
+          spec: The start; ``None`` for a session that has had none here, or whose
+            process attached by its own ``Hello``, as a person's foreground one does.
+
+        """
+        live = self._sessions.get(session_id)
+        return None if live is None else live.spec
+
+    def coming_up(self, session_id: UUID) -> UUID | None:
+        """Return the session's process started here whose agent is still to come up.
+
+        Args:
+          session_id: The session.
+
+        Returns:
+          process_id: The process, from its start until its agent says what it does,
+            or its start ends; ``None`` for none. Its socket may have closed while its
+            daemon's report is still to come.
+
+        """
+        live = self._sessions.get(session_id)
+        return None if live is None else live.coming_up
 
     def process(self, session_id: UUID) -> AgentProcess | None:
         """Return the process serving a session, or the last that did.
@@ -722,40 +800,55 @@ class SessionRelay:
             if waiter.done() and waiter.result():
                 raise HostRevokedError(f"host {host_id} was revoked")
 
-    def give_up(self, session_id: UUID, *, process_id: UUID, taken: bool) -> bool:
-        """Detach a start that neither attached nor was reported in its time.
+    def give_up(
+        self,
+        session_id: UUID,
+        *,
+        process_id: UUID,
+        taken: bool,
+        hello: bool = False,
+    ) -> bool:
+        """Detach a start whose agent neither came up nor was reported in its time.
 
-        A start its daemon took has its time from the take, and one still queued from
-        the start; each give-up leaves the other kind as it is, so a start taken a
-        moment before its queued time ran out still has its own. Any other process,
-        and this one once it said ``Hello``, was stopped or ended, is left as it is.
+        A start has three times, each its own give-up: while queued, from the start;
+        once its daemon took it, until its process says ``Hello``; once it said it,
+        until its agent says what it does, which takes as long as restoring the
+        session and building its agent. Each leaves a start in another of them as it
+        is, so a start taken a moment before its queued time ran out still has its
+        own. Any other process, and this one once its agent came up, was stopped or
+        ended, is left as it is. One that said ``Hello`` is told to end, and a remote
+        agent service to end it.
 
         Args:
           session_id: The session.
           process_id: The process its start was for.
           taken: Whether to give up on the start once its daemon took it; else while
             no daemon has.
+          hello: Whether to give up on it once its process said ``Hello``; else, when
+            taken, while it has not.
 
         Returns:
-          gave_up: Whether it was detached, failed, as :data:`NOT_STARTED` once taken
-            and :data:`NOT_TAKEN` while queued; the caller then revokes its key.
+          gave_up: Whether it was detached, failed, as :data:`NOT_TAKEN` while queued,
+            :data:`NOT_STARTED` before its ``Hello`` and :data:`NOT_UP` after; the
+            caller then revokes its key.
 
         """
         live = self._sessions.get(session_id)
         if (
             live is None
             or live.process is None
-            or live.process.process_id != process_id
-            or live.process.state != "starting"
+            or live.coming_up != process_id
             or (live.offer is None) != taken
+            # Its ``Hello`` gave it a version, kept while its socket is down.
+            or (taken and bool(live.process.version) != hello)
         ):
             return False
-        self._detach(
-            session_id,
-            live,
-            reason=NOT_STARTED if taken else NOT_TAKEN,
-            failed=True,
-        )
+        connection = live.connection
+        reason = NOT_UP if hello else NOT_STARTED if taken else NOT_TAKEN
+        self._stop_remote(live)
+        self._detach(session_id, live, reason=reason, failed=True)
+        if connection is not None:
+            _close(connection, wire_terminals.CLOSE_ENDED, reason)
         return True
 
     def ended(self, report: ProcessEnded, *, host_id: UUID) -> None:
@@ -788,16 +881,17 @@ class SessionRelay:
                 session_id,
                 live,
                 reason=report.reason,
-                # Still starting, it never said ``Hello`` and no one stopped it; one
-                # given up on stays failed whatever its late exit says. No code is a
-                # daemon that restarted while it ran, which sees its end and not how.
-                # One a person stopped did not fail, whatever its code: its service
-                # ends it with a TERM, which sagent answers 130.
+                # Still coming up, its agent never said what it does and no one
+                # stopped it, whatever its code; one given up on stays failed
+                # whatever its late exit says. No code is a daemon that restarted
+                # while it ran, which sees its end and not how. One a person stopped
+                # did not fail, whatever its code: its service ends it with a TERM,
+                # which sagent answers 130.
                 failed=(
                     report.exit_code not in (0, None)
                     and live.stopped != process.process_id
                 )
-                or process.state == "starting"
+                or live.coming_up == process.process_id
                 or process.failed,
                 exit_code=report.exit_code,
             )
@@ -863,12 +957,13 @@ class SessionRelay:
                 )
 
     def forget_idle(self, *, keyed: frozenset[UUID]) -> None:
-        """Forget each session nothing of is live and no viewer watches.
+        """Forget each session nothing of is live, no viewer watches and no line waits.
 
         Nothing of it is live when it has had no process, or its process is detached
-        and its key is not: a process whose key still lives may say ``Hello`` again,
-        and must still hear that it was stopped. A session forgotten reads as one
-        that has had no process.
+        and neither its key nor that of the last process stopped is: a process whose
+        key still lives may say ``Hello`` again, and must still hear that it was
+        stopped, a start since or not. Lines a failed start held wait for the next
+        start. A session forgotten reads as one that has had no process.
 
         Args:
           keyed: Each process a live key was minted for.
@@ -876,11 +971,21 @@ class SessionRelay:
         """
         for session_id, live in list(self._sessions.items()):
             process = live.process
-            if not live.viewers and (
+            if not (live.viewers or live.carried) and (
                 process is None
-                or (process.state == "detached" and process.process_id not in keyed)
+                or (
+                    process.state == "detached"
+                    and process.process_id not in keyed
+                    and live.stopped not in keyed
+                )
             ):
                 del self._sessions[session_id]
+                if (
+                    live.host_id is not None
+                    and process is not None
+                    and _stoppable(process)
+                ):
+                    self._runs_changed(live.host_id)
 
     def _attach(
         self,
@@ -920,6 +1025,9 @@ class SessionRelay:
             live.remote = remote
             live.connection = connection
             live.output = ""
+            live.spec = None
+            live.fallback = None
+            live.held, live.carried = live.carried, list[_Unsent]()
             self._change(
                 live,
                 AgentProcess(
@@ -932,10 +1040,10 @@ class SessionRelay:
                     since=_now(),
                 ),
             )
-        for held in live.held:
-            connection.unsent += held.size
-            connection.outbox.put_nowait(held)
-        live.held.clear()
+        # A start's are held until its agent comes up, which a client that says
+        # ``Hello`` before it builds its agent may never do.
+        if live.coming_up is None:
+            _send_held(live, connection)
         # Either way above holds the process, attached.
         assert isinstance(live.process, AgentProcess)
         _logger.info(
@@ -980,6 +1088,12 @@ class SessionRelay:
                 self._keep(live, frame, size=size)
             elif isinstance(frame, StateLine):
                 live.state = frame.state
+                # Its agent is built: a process sends its state only once it is, a
+                # client that says ``Hello`` first as well as one that builds first.
+                if live.coming_up is not None:
+                    live.coming_up = None
+                    live.fallback = None
+                    _send_held(live, connection)
             else:
                 live.settings = frame.settings
             self._fan_out(live, frame, size=size)
@@ -1001,8 +1115,8 @@ class SessionRelay:
         """Refuse ``unsent`` when, with ``unsent_bytes`` not sent yet, it passes the cap."""
         if unsent_bytes + unsent.size > self._input_bytes:
             raise InputRefusedError(
-                f"the agent holds {unsent_bytes} bytes of inputs it has not read, of "
-                f"the {self._input_bytes} it may; send this once it has read them",
+                f"The queue has {unsent_bytes:,} of {self._input_bytes:,} bytes "
+                "in use. Try again in a moment.",
             )
 
     def _fan_out(self, live: _Session, line: ViewerFrame, *, size: int) -> None:
@@ -1030,14 +1144,7 @@ class SessionRelay:
     ) -> AgentProcess:
         """Detach the session's process for ``reason``, closing its socket; return it."""
         connection = live.connection
-        # A remote agent service that took the start runs the process, and ends it
-        # whole: an agent broken into need not heed its socket's close. An untaken
-        # start runs nowhere, and a person's own daemon ends its agents itself.
-        if live.remote and live.offer is None and live.host_id is not None:
-            assert isinstance(live.process, AgentProcess)
-            stop = StopProcess(process_id=live.process.process_id)
-            self._stops.setdefault(live.host_id, deque()).append(stop)
-            self._wake(live.host_id)
+        self._stop_remote(live)
         self._detach(session_id, live, reason=reason)
         # Read before the close is awaited, while it is still the session's.
         detached = live.process
@@ -1049,7 +1156,9 @@ class SessionRelay:
 
     # A process that ``failed`` is logged as a warning, with ``exit_code`` and the end
     # of its output, so a start that never came up can be alerted on; any other detach,
-    # a person's stop included, is logged as info.
+    # a person's stop included, is logged as info. Only a start whose agent has yet to
+    # come up holds a fallback, so a failure after, or a stop, runs none. A failed
+    # start's held lines are the person's, held for the next start; a stop's go.
     def _detach(
         self,
         session_id: UUID,
@@ -1062,8 +1171,12 @@ class SessionRelay:
         """Detach the process: forget its socket, its start and all it said it was."""
         process = live.process
         assert isinstance(process, AgentProcess)
+        fallback, live.fallback = live.fallback, None
+        live.coming_up = None
         live.connection = None
-        live.held.clear()
+        held, live.held = live.held, list[_Unsent]()
+        if failed:
+            live.carried += [each for each in held if each.carried]
         self._take_back_offer(live)
         live.state = None
         live.settings = ()
@@ -1090,6 +1203,9 @@ class SessionRelay:
                 reason,
                 live.output,
             )
+            if fallback is not None:
+                assert isinstance(live.process, AgentProcess)
+                fallback(live.process, live.output)
         else:
             _logger.info(
                 "process detached: session=%s process=%s reason=%r",
@@ -1097,6 +1213,32 @@ class SessionRelay:
                 process.process_id,
                 reason,
             )
+
+    def _unsocketed(self, live: _Session) -> None:
+        """Make a start still to come up ``starting`` again: its socket closed."""
+        process = live.process
+        assert isinstance(process, AgentProcess)
+        live.connection = None
+        self._change(
+            live,
+            process.model_copy(update={"state": "starting", "since": _now()}),
+        )
+        _logger.info(
+            "process still to come up lost its socket: session=%s process=%s",
+            process.session_id,
+            process.process_id,
+        )
+
+    # A remote agent service that took the start runs the process, and ends it whole: an
+    # agent broken into need not heed its socket's close. An untaken start runs nowhere,
+    # and a person's own daemon ends its agents itself.
+    def _stop_remote(self, live: _Session) -> None:
+        """Have the remote agent service that runs the session's process end it."""
+        if live.remote and live.offer is None and live.host_id is not None:
+            assert isinstance(live.process, AgentProcess)
+            stop = StopProcess(process_id=live.process.process_id)
+            self._stops.setdefault(live.host_id, deque()).append(stop)
+            self._wake(live.host_id)
 
     def _change(self, live: _Session, process: AgentProcess) -> None:
         """Hold ``process`` as the session's, telling viewers when its state or reason moved."""
@@ -1108,6 +1250,8 @@ class SessionRelay:
         ):
             line = ProcessLine(process=process)
             self._fan_out(live, line, size=len(line.model_dump_json().encode()))
+            if live.host_id is not None:
+                self._runs_changed(live.host_id)
 
     def _take_back_offer(self, live: _Session) -> None:
         """Forget a start no daemon has taken yet."""
@@ -1162,7 +1306,7 @@ class SessionRelay:
 
     def _forget_if_idle(self, session_id: UUID, live: _Session) -> None:
         """Drop a session that holds nothing: no process, viewer or held input."""
-        if live.process is None and not live.viewers and not live.held:
+        if live.process is None and not (live.viewers or live.held or live.carried):
             _ = self._sessions.pop(session_id, None)
 
 
@@ -1177,6 +1321,10 @@ class _Unsent:
     text: str
     size: int
     """The bytes of ``text``, which count against the session's ``input_bytes``."""
+
+    carried: bool = True
+    """Whether a start that fails hands it to the next: a person's line is; what the
+    server tells one start's agent is not."""
 
 
 @dataclass(slots=True, kw_only=True, eq=False)
@@ -1239,8 +1387,22 @@ class _Session:
     offer: ServeSession | None = None
     """A start no daemon has taken yet."""
 
+    spec: ProcessSpec | None = None
+    """The start of its process as asked, kept after it ends; ``None`` for a process
+    that attached by its own ``Hello``."""
+
+    coming_up: UUID | None = None
+    """The process started here whose agent has not yet come up, nor its start ended:
+    from its start until it says what its agent does, is given up on, stopped, or
+    reported ended. A socket's close leaves it ``starting`` again, as its daemon's
+    report may follow."""
+
+    fallback: Fallback | None = None
+    """What runs if ``coming_up`` fails to come up."""
+
     stopped: UUID | None = None
-    """The last process a person stopped, whose exit code then tells of no failure."""
+    """The last process a person stopped, whose exit code then tells of no failure, and
+    whose key lives on a minute after a start replaced it."""
 
     state: AgentState | None = None
     settings: tuple[Setting, ...] = ()
@@ -1253,24 +1415,43 @@ class _Session:
 
     viewers: set[_Viewer] = field(default_factory=set[_Viewer])
     held: list[_Unsent] = field(default_factory=list[_Unsent])
-    """Inputs sent while the process was starting."""
+    """Inputs sent while a start's agent was still to come up."""
+
+    carried: list[_Unsent] = field(default_factory=list[_Unsent])
+    """The lines held for starts that failed, which the next start holds."""
 
     output: str = ""
     """The end of the output its process's daemon reported as it ended, which only a
     writer of the session reads; never in a line."""
 
 
-def _refusal(process: AgentProcess | None, hello: Hello) -> tuple[int, str] | None:
+def _refusal(
+    process: AgentProcess | None,
+    hello: Hello,
+    *,
+    minted: bool,
+) -> tuple[int, str] | None:
     """Return the close a ``Hello`` gets instead of the session, or ``None``."""
     if process is None:
         return None
     if process.state != "detached":
         if hello.process_id == process.process_id:
             return None
-        return (wire_terminals.CLOSE_TAKEN_OVER, "another process holds this session")
-    if hello.process_id == process.process_id and process.reason != "disconnected":
-        return (wire_terminals.CLOSE_ENDED, "this process was stopped or has ended")
-    return None
+        return (
+            wire_terminals.CLOSE_TAKEN_OVER,
+            "another process holds this session",  # pragma: no mutate[diagnostic-text] -- A process reads the code; a person reads this.
+        )
+    if hello.process_id == process.process_id:
+        if process.reason == "disconnected":
+            return None
+    # Another process has held the session since, and a minted key serves only its own
+    # start: a move's source keeps its key a minute after, for its last upload.
+    elif not minted:
+        return None
+    return (
+        wire_terminals.CLOSE_ENDED,
+        "this process was stopped or has ended",  # pragma: no mutate[diagnostic-text] -- A process reads the code; a person reads this.
+    )
 
 
 def _stoppable(process: AgentProcess) -> bool:
@@ -1294,6 +1475,20 @@ async def _still_allowed(allowed: Allowed) -> bool:
     except Exception:
         _logger.warning("session relay: whether a rule holds is unknown", exc_info=True)
         return True
+
+
+def _unsent(sent: Input, *, carried: bool = True) -> _Unsent:
+    """Return ``sent`` as it goes on the socket."""
+    text = sent.model_dump_json()
+    return _Unsent(text=text, size=len(text.encode()), carried=carried)
+
+
+def _send_held(live: _Session, connection: _Connection) -> None:
+    """Pass every input held for the session to ``connection``, in order."""
+    for held in live.held:
+        connection.unsent += held.size
+        connection.outbox.put_nowait(held)
+    live.held = []
 
 
 def _close(connection: _Connection, code: int | None, reason: str = "") -> None:

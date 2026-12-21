@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS inquiries (
     -- row, change its edges or delete it (``api/locks.py``). Setting it records no
     -- change, so it leaves ``modified`` alone.
     locked         BOOLEAN NOT NULL DEFAULT FALSE,
+    -- When an AgentSession last took a turn: ``coalesce(timestamp, created)`` of its
+    -- newest live user or assistant message by (part, idx); NULL with none, and on
+    -- every other kind. Kept by ``session_last_turn_refresh`` below, never by a user,
+    -- so a plain fixed column. It is the transcript's, so only the session list reads
+    -- it, behind ``visible_sql``; the export skips it. Added in 086.
+    last_turn_at   TIMESTAMPTZ,
     created        TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     modified       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
 
@@ -157,6 +163,11 @@ CREATE INDEX IF NOT EXISTS idx_inquiries_subscribers_gin
 -- Tie-breaker index for offset pagination over ``list_kind``.
 CREATE INDEX IF NOT EXISTS idx_inquiries_created_id
     ON inquiries (created DESC, id DESC);
+-- A person's sessions, newest activity first: the session list's one read. Added in
+-- 086.
+CREATE INDEX IF NOT EXISTS idx_inquiries_session_activity
+    ON inquiries (account, (coalesce(last_turn_at, created)) DESC, id DESC)
+    WHERE kind = 'AgentSession';
 
 -- Only the columns an inquiry's text is made of stamp the row, so an update that
 -- names none of them (scores, labels, status, the lock) never calls this.
@@ -912,6 +923,62 @@ CREATE TABLE IF NOT EXISTS session_manifests (
     UNIQUE (session_id, name)
 );
 
+-- ``inquiries.last_turn_at``, kept by triggers, not the writers: an append, a manifest
+-- that shrinks or grows a part, a fork's copy and the legacy retype each move it, and
+-- one that skipped it would leave a session listed at a stale time with nothing
+-- failing. Statement-level, so a batch costs one lookup per session; one that moves no
+-- turn writes no row. Added in 086.
+-- Locks the sessions' rows first, in id order, and reads the turn after, so of two
+-- appends to one session the later reads the earlier's records. NO KEY UPDATE never
+-- blocks a record insert's foreign-key check.
+CREATE OR REPLACE FUNCTION session_last_turn_refresh() RETURNS trigger
+LANGUAGE plpgsql AS $refresh$
+DECLARE
+    sessions uuid[];
+BEGIN
+    SELECT array_agg(DISTINCT session_id ORDER BY session_id) INTO sessions
+      FROM touched;
+    PERFORM 1 FROM inquiries WHERE id = ANY (sessions) ORDER BY id FOR NO KEY UPDATE;
+    UPDATE inquiries AS s SET last_turn_at = turn.at
+      FROM unnest(sessions) AS touched_session(id)
+      LEFT JOIN LATERAL (
+          SELECT coalesce(r.timestamp, r.created) AS at
+            FROM session_records AS r
+            JOIN session_manifests AS m
+              ON m.session_id = r.session_id AND m.part = r.part
+           WHERE r.session_id = touched_session.id AND r.idx < m.records
+             AND r.kind IN ('UserMessage', 'AssistantMessage')
+           ORDER BY r.part DESC, r.idx DESC LIMIT 1
+      ) AS turn ON TRUE
+     WHERE s.id = touched_session.id AND s.kind = 'AgentSession'
+       AND s.last_turn_at IS DISTINCT FROM turn.at;
+    RETURN NULL;
+END
+$refresh$;
+
+CREATE OR REPLACE TRIGGER session_records_last_turn
+    AFTER INSERT ON session_records
+    REFERENCING NEW TABLE AS touched
+    FOR EACH STATEMENT EXECUTE FUNCTION session_last_turn_refresh();
+
+CREATE OR REPLACE TRIGGER session_manifests_insert_last_turn
+    AFTER INSERT ON session_manifests
+    REFERENCING NEW TABLE AS touched
+    FOR EACH STATEMENT EXECUTE FUNCTION session_last_turn_refresh();
+
+CREATE OR REPLACE TRIGGER session_manifests_update_last_turn
+    AFTER UPDATE ON session_manifests
+    REFERENCING NEW TABLE AS touched
+    FOR EACH STATEMENT EXECUTE FUNCTION session_last_turn_refresh();
+
+-- The goal records the session list's and a chat head's goal lookup reads, newest
+-- first within a part; a small fraction of all records. Added in 086.
+CREATE INDEX IF NOT EXISTS idx_session_records_goals
+    ON session_records (session_id, part DESC, idx DESC)
+    WHERE (kind = 'ContextState' AND payload ->> 'kind' = 'goal_status')
+       OR (kind = 'UncategorizedRecord'
+           AND payload ->> 'kind' = 'event_msg/thread_goal_updated');
+
 -- Ciphertext, split from the record so retention can drop it without
 -- touching what search indexes. ``Thinking.encrypted`` is the IR's only
 -- ciphertext, so the record's own key suffices.
@@ -1087,7 +1154,8 @@ CREATE TABLE IF NOT EXISTS visual_report_revisions (
     UNIQUE (author_id, publish_key)
 );
 
--- Who a science chat is shared with: each person posts into it as its starter does.
+-- Who a science chat is shared with: each person reads it, and posts into it as its
+-- starter does only while ``writes``, which its starter grants (085).
 -- A share follows the conversation (the ``chat:<id>`` its sessions carry), not one
 -- session, so it outlives a session the assistant reopens. No FK: a conversation is
 -- no row, and a person may be shared with before they first sign in. Added in 043.
@@ -1096,6 +1164,7 @@ CREATE TABLE IF NOT EXISTS science_chat_shares (
     email           TEXT NOT NULL CHECK (email = lower(email)),
     shared_by       TEXT NOT NULL,
     shared_at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    writes          BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (conversation_id, email)
 );
 CREATE INDEX IF NOT EXISTS idx_science_chat_shares_email

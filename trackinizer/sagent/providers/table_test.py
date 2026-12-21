@@ -478,10 +478,7 @@ def test_a_line_parses_back_to_its_tags(tags: ModelTags) -> None:
             ),
             "anthropic/opus-5.5+fullcontext+medthink",
         ),
-        (
-            ModelTags(model="opus", effort="none"),
-            "opus+nothink",  # codespell:ignore nothink
-        ),
+        (ModelTags(model="opus", effort="none"), "opus+nothink"),
         (
             ModelTags(model="opus", context=258_000, service_tier="priority"),
             "opus+258k+priority",
@@ -552,9 +549,9 @@ def test_settings_name_their_size_their_effort_and_only_choices_made() -> None:
         str(ModelTags.from_settings(row, counted, provider="vendor", account="work")),
     ]
     assert lines == [
-        "opus-4.8+fullcontext+nothink",  # codespell:ignore nothink
-        "vendor/opus-4.8+smallcontext+nothink",  # codespell:ignore nothink
-        "work@vendor/opus-4.8+100k+nothink",  # codespell:ignore nothink
+        "opus-4.8+fullcontext+nothink",
+        "vendor/opus-4.8+smallcontext+nothink",
+        "work@vendor/opus-4.8+100k+nothink",
     ]
 
 
@@ -805,6 +802,7 @@ providers:
             cache_ttl_sec, manage_context_server_side]
     retries_internally: true
     keeps_user_turns_apart: true
+    max_held_call_sec: 100.0
     thinking: {effort: [none, low]}
     models:
       example-1.0: {account_auth: true}
@@ -827,6 +825,7 @@ providers:
     assert row.retries_internally
     assert row.account_auth
     assert row.keeps_user_turns_apart
+    assert row.max_held_call_sec == 100.0
     assert row.service_tier == {"auto", "default", "priority"}
     assert row.prices.window == 1000
     # A card applies to prompts past its threshold, up to the next card's.

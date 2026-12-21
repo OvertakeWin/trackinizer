@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from types import TracebackType
 
+    from trackinizer.wire.json_types import JSON
     from trackinizer.wire.seq_ranges import SeqRange
     from trackinizer.wire.wire_metrics_query import MetricMaskClause, MetricRankRow
     from trackinizer.wire.wire_sessions import MessageKind, SessionAgent
@@ -468,7 +469,7 @@ class FakeClient:
         if status is not None:
             rows = [row for row in rows if row.get("status") == status]
         for filt in filters:
-            rows = [row for row in rows if bool(match_filter(_storage_view(row), filt))]  # pyrefly: ignore[unnecessary-type-conversion] -- The stub's type hides the runtime value (numpy/torch scalar or non-str key); the conversion is load-bearing.
+            rows = [row for row in rows if match_filter(_storage_view(row), filt)]
         if fields is not None:
             rows = [{k: v for k, v in row.items() if k in fields} for row in rows]
         return cast(
@@ -1042,6 +1043,7 @@ class FakeClient:
         from_label: str = "",
         booked: MessageKind | None = None,
         key: uuid.UUID | None = None,
+        extra: JSON | None = None,
     ) -> list[uuid.UUID]:
         """Message agent."""
         self.calls.append(
@@ -1053,6 +1055,7 @@ class FakeClient:
                     "from_label": from_label,
                     "booked": booked,
                     "key": key,
+                    "extra": extra,
                 },
             ),
         )
@@ -1099,6 +1102,17 @@ class FakeClient:
         """Hide or show Chat."""
         self.calls.append(("chat_window", (canvas_id,), {"hidden": hidden}))
         return {"id": str(canvas_id), "revision": 0, "visuals": []}
+
+    def share_chat(
+        self,
+        conversation_id: uuid.UUID,
+        email: str,
+        *,
+        writes: bool,
+    ) -> list[str]:
+        """Share a chat with a person."""
+        self.calls.append(("share_chat", (conversation_id, email), {"writes": writes}))
+        return [email]
 
     def set_preferences(
         self,

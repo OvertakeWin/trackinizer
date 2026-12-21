@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import override
+from unittest.mock import AsyncMock
 
 import asyncio
 import uuid
@@ -234,7 +235,7 @@ async def test_a_browser_reattaching_resumes_from_its_offset() -> None:
     world = _World()
     term, _, first = await world.live()
     await world.relay.from_daemon(term, Frame.OUTPUT, b"abcdef")
-    world.relay.detach_browser(term, first)
+    await world.relay.detach_browser(term, first)
 
     second = _Socket()
     await world.relay.attach_browser(term, second, offset=2)
@@ -250,7 +251,7 @@ async def test_an_offset_past_the_ring_resumes_at_its_start_with_no_stream_bytes
     term, _, first = await world.live()
     term.ring = Ring(capacity=4)
     await world.relay.from_daemon(term, Frame.OUTPUT, b"abcdefgh")
-    world.relay.detach_browser(term, first)
+    await world.relay.detach_browser(term, first)
 
     second = _Socket()
     await world.relay.attach_browser(term, second, offset=1)
@@ -301,7 +302,7 @@ async def test_a_second_browser_takes_over_and_closes_the_first_with_4001() -> N
     second = _Socket()
 
     await world.relay.attach_browser(term, second, offset=0)
-    world.relay.detach_browser(term, first)
+    await world.relay.detach_browser(term, first)
 
     assert first.closed == [wire_terminals.CLOSE_TAKEN_OVER]
     assert term.browser is second
@@ -316,14 +317,20 @@ async def test_a_shell_with_its_daemon_lives_on_without_a_browser_input_or_end(
     world = _World()
     term, host, browser = await world.live()
     if browser_left:
-        world.relay.detach_browser(term, browser)
+        await world.relay.detach_browser(term, browser)
 
     for _ in range(3):
         world.clock.now += wire_terminals.DAEMON_GRACE_SEC * 10
         await world.relay.sweep()
 
     assert world.relay.terminal(term.id) is term
-    assert (host.sent, host.closed, browser.closed) == ([], [], [])
+    # A browser's leaving takes back its direct link, if any, and nothing else.
+    route = wire_terminals.encode_route(wire_terminals.ROUTE_RELAY, term.ring.end)
+    assert (host.sent, host.closed, browser.closed) == (
+        [(Frame.ROUTE, route)] if browser_left else [],
+        [],
+        [],
+    )
 
 
 @pytest.mark.asyncio
@@ -452,12 +459,117 @@ async def test_close_host_sends_4410_to_both_sockets() -> None:
 @pytest.mark.asyncio
 async def test_the_sweep_ends_a_terminal_whose_owner_or_credential_died() -> None:
     world = _World()
-    term, _, browser = await world.live()
+    term, host, browser = await world.live()
     world.dead.add(term.id)
 
     await world.relay.sweep()
 
     assert browser.closed == [wire_terminals.CLOSE_HOST_REVOKED]
+    assert host.sent == [(Frame.STOP, b"")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["signed in", "signed out", "unknown"])
+async def test_the_sweep_closes_a_browser_no_longer_signed_in_and_keeps_its_shell(
+    caplog: pytest.LogCaptureFixture,
+    answer: str,
+) -> None:
+    """A question that fails says yes, as the host's does; the shell is never stopped."""
+    world = _World()
+    term, host, browser = await world.live()
+    asked = (
+        AsyncMock(side_effect=OSError("database blip"))
+        if answer == "unknown"
+        else AsyncMock(return_value=answer == "signed in")
+    )
+    term.signed_in = asked
+    term.direct_until = 5.0
+    await world.relay.from_daemon(term, Frame.OUTPUT, b"$ ")
+
+    await world.relay.sweep()
+
+    out = answer == "signed out"
+    assert term.direct_until == (0.0 if out else 5.0)
+    assert asked.await_count == 1
+    assert (term.browser, term.signed_in, browser.closed) == (
+        (None, None, [wire_terminals.CLOSE_REFUSED]) if out else (browser, asked, [])
+    )
+    # Its direct channel, if any, is taken back: the daemon drops it on ROUTE relay.
+    route = wire_terminals.encode_route(wire_terminals.ROUTE_RELAY, 2)
+    assert (world.relay.terminal(term.id), host.sent, host.closed) == (
+        term,
+        [(Frame.ROUTE, route)] if out else [],
+        [],
+    )
+    assert (f"terminal {term.id}: sign-in unknown" in caplog.text) is (
+        answer == "unknown"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_takeover_during_the_sweeps_question_keeps_the_new_browser() -> None:
+    """The sweep's answer is about the browser it asked, not one attached since.
+
+    The old browser is signed out. While its question is out, a signed-in browser
+    takes the terminal over, as ``terminal_web_socket`` does: its own question, then
+    the attach. The old one's no closes neither the new one nor its link.
+    """
+    world = _World()
+    term, host, first = await world.live()
+    second = _Socket()
+    asked, answered = asyncio.Event(), asyncio.Event()
+
+    async def first_signed_out() -> bool:
+        asked.set()
+        _ = await answered.wait()
+        return False
+
+    term.signed_in = first_signed_out
+    still = AsyncMock(return_value=True)
+    sweeping = asyncio.create_task(world.relay.sweep())
+    _ = await asked.wait()
+    term.signed_in = still
+    await world.relay.attach_browser(term, second, offset=0)
+    del host.sent[:]
+
+    answered.set()
+    await sweeping
+
+    assert first.closed == [wire_terminals.CLOSE_TAKEN_OVER]
+    assert (term.browser, term.signed_in, second.closed, host.sent) == (
+        second,
+        still,
+        [],
+        [],
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_asks_no_sign_in_of_a_terminal_with_no_browser() -> None:
+    world = _World()
+    term, _, browser = await world.live()
+    await world.relay.detach_browser(term, browser)
+    asked = AsyncMock(return_value=False)
+    term.signed_in = asked
+
+    await world.relay.sweep()
+
+    assert (asked.await_count, browser.closed) == (0, [])
+
+
+@pytest.mark.asyncio
+async def test_a_browser_that_leaves_takes_its_sign_in_question_with_it() -> None:
+    """Another socket's departure leaves the attached browser's question in place."""
+    world = _World()
+    term, _, browser = await world.live()
+    asked = AsyncMock(return_value=True)
+    term.signed_in = asked
+
+    await world.relay.detach_browser(term, _Socket())
+    kept = term.signed_in
+    await world.relay.detach_browser(term, browser)
+
+    assert (kept, term.signed_in) == (asked, None)
 
 
 @pytest.mark.asyncio
@@ -851,6 +963,31 @@ async def test_a_wait_returns_an_open_at_once_and_marks_the_host_ready() -> None
     assert not world.relay.ready(_HOST)
 
 
+def test_the_first_wait_says_the_host_became_ready() -> None:
+    """Only a wait that finds the host not ready says so: the route bumps on it alone."""
+    world = _World()
+
+    assert world.relay.arrive(_HOST)
+    assert world.relay.ready(_HOST)
+    world.clock.now += wire_terminals.WAIT_LEASE_SEC
+    assert not world.relay.arrive(_HOST)
+    world.clock.now += wire_terminals.WAIT_LEASE_SEC + 1
+    assert not world.relay.ready(_HOST)
+    assert world.relay.arrive(_HOST)
+    assert world.relay.arrive(uuid.UUID(int=9))
+
+
+def test_a_lapsed_wait_is_told_once_and_the_next_wait_is_ready_again() -> None:
+    world = _World()
+    assert world.relay.arrive(_HOST)
+    assert world.relay.lapsed() == []
+    world.clock.now += wire_terminals.WAIT_LEASE_SEC + 1
+
+    assert world.relay.lapsed() == [_HOST]
+    assert world.relay.lapsed() == []
+    assert world.relay.arrive(_HOST)
+
+
 @pytest.mark.asyncio
 async def test_a_wait_with_nothing_queued_returns_none_and_an_open_is_offered_once() -> (
     None
@@ -1062,7 +1199,9 @@ async def test_a_host_send_that_fails_unexpectedly_spares_the_rest_of_a_sweep(
     await world.relay.sweep()
 
     assert (first.ended, second.ended) == (False, True)
-    assert f"terminal {first.id}: sweep failed" in caplog.text
+    (failed,) = [r for r in caplog.records if r.getMessage().endswith("sweep failed")]
+    assert failed.getMessage() == f"terminal {first.id}: sweep failed"
+    assert isinstance(failed.exc_info, tuple)
 
 
 @pytest.mark.asyncio
@@ -1306,7 +1445,7 @@ async def test_a_tab_opened_again_and_again_replays_all_output_with_nothing_lost
     await world.relay.from_daemon(term, Frame.OUTPUT, b"$ ls\r\n")
     for shown in (b"a\r\n", b"b\r\n"):
         await world.relay.from_daemon(term, Frame.KEEPALIVE, _KEEPALIVE)
-        world.relay.detach_browser(term, browser)
+        await world.relay.detach_browser(term, browser)
         browser = _Socket()
         await world.relay.attach_browser(term, browser, offset=0)
         # The host, asked back from the ring's end, replays what went direct.
@@ -1314,7 +1453,7 @@ async def test_a_tab_opened_again_and_again_replays_all_output_with_nothing_lost
         await world.relay.from_daemon(term, Frame.ACK, end.to_bytes(8))
         await world.relay.from_daemon(term, Frame.OUTPUT, shown)
 
-    world.relay.detach_browser(term, browser)
+    await world.relay.detach_browser(term, browser)
     last = _Socket()
     await world.relay.attach_browser(term, last, offset=0)
 
@@ -1336,7 +1475,7 @@ async def test_a_browser_attaching_to_a_direct_terminal_asks_the_host_back_to_th
     term, host, first = await world.live()
     await world.relay.from_daemon(term, Frame.OUTPUT, b"abc")
     await world.relay.from_daemon(term, Frame.KEEPALIVE, _KEEPALIVE)
-    world.relay.detach_browser(term, first)
+    await world.relay.detach_browser(term, first)
     del host.sent[:]
 
     await world.relay.attach_browser(term, _Socket(), offset=0)
@@ -1353,7 +1492,7 @@ async def test_a_browser_attaching_to_a_relayed_terminal_resets_negotiation() ->
     term, host, first = await world.live()
     await world.relay.from_daemon(term, Frame.KEEPALIVE, _KEEPALIVE)
     world.clock.now += 3 * wire_terminals.KEEPALIVE_SEC + 1
-    world.relay.detach_browser(term, first)
+    await world.relay.detach_browser(term, first)
     del host.sent[:]
 
     await world.relay.attach_browser(term, _Socket(), offset=0)
@@ -1393,7 +1532,8 @@ async def test_a_keepalive_holds_the_direct_mark_for_three_periods() -> None:
         Frame.KEEPALIVE,
         wire_terminals.encode_keepalive(2_500, output_idle_ms=0),
     )
-    world.relay.detach_browser(term, first)
+    await world.relay.detach_browser(term, first)
+    del host.sent[:]
 
     world.clock.now += 3 * wire_terminals.KEEPALIVE_SEC - 1
     await world.relay.attach_browser(term, _Socket(), offset=0)

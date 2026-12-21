@@ -7,7 +7,8 @@ test client cannot share the session event loop that owns the database.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from datetime import datetime
+from typing import TYPE_CHECKING, override
 
 import asyncio
 import uuid
@@ -29,9 +30,16 @@ from trackinizer.server.api.conftest import (
     TerminalWorld,
     refusal_detail_code,
 )
+from trackinizer.server.api.daemon_routes import HostPresence, daemon_left
 from trackinizer.server.config import Assistant, Config
 from trackinizer.wire import wire_terminals
-from trackinizer.wire.wire_daemon import ENROLL_PATH, JOIN_PATH, REVOKE_PATH
+from trackinizer.wire.wire_daemon import (
+    ENROLL_PATH,
+    HEARTBEAT_PATH,
+    JOIN_PATH,
+    OFFLINE_AFTER_SEC,
+    REVOKE_PATH,
+)
 from trackinizer.wire.wire_hosts import HOSTS_PATH
 from trackinizer.wire.wire_terminals import HostsVersion, TerminalHosts
 
@@ -99,6 +107,17 @@ class _Peer:
                 return decode_frame(message["bytes"])
             assert message["type"] == "websocket.accept", message
 
+    async def sent(self) -> list[tuple[Frame, bytes]]:
+        """Return each frame sent to this peer so far, without waiting for more."""
+        await asyncio.sleep(0.05)  # house-ignore[sleep] -- The relay signals no send.
+        frames: list[tuple[Frame, bytes]] = []
+        while not self._outbox.empty():
+            message = self._outbox.get_nowait()
+            if message["type"] == "websocket.send":
+                assert isinstance(message["bytes"], bytes)
+                frames.append(decode_frame(message["bytes"]))
+        return frames
+
     async def close_code(self) -> int:
         """Return the code this peer was closed with."""
         while True:
@@ -106,6 +125,24 @@ class _Peer:
             if message["type"] == "websocket.close":
                 assert isinstance(message["code"], int)
                 return message["code"]
+
+
+class _HeldPeer(_Peer):
+    """A peer that, once told to, holds each message of one type until released."""
+
+    def __init__(self, path: str, headers: Mapping[str, str], *, hold: str) -> None:
+        self.hold = hold
+        self.holding = False
+        self.held = asyncio.Event()
+        self.release = asyncio.Event()
+        super().__init__(path, headers)
+
+    @override
+    async def _send(self, message: Message) -> None:
+        if self.holding and message["type"] == self.hold:
+            self.held.set()
+            _ = await self.release.wait()
+        await super()._send(message)
 
 
 def _browser_peer(world: TerminalWorld, cookie: str, terminal_id: uuid.UUID) -> _Peer:
@@ -407,7 +444,11 @@ async def test_the_listing_names_every_live_terminal_of_the_canvas_with_its_surf
         (await world.call("GET", path, headers=world.browser(cookie))).json(),
         dict[str, object],
     )
-    assert before["hosts"] == [
+    # When it was last seen is the join's time, which its own test reads.
+    assert [
+        {name: value for name, value in host.items() if name != "last_seen"}
+        for host in from_plain(before["hosts"], list[dict[str, object]])
+    ] == [
         {
             "name": "gx10",
             "status": "online",
@@ -734,6 +775,179 @@ async def test_a_host_an_agent_enrolled_opens_no_terminal_until_its_owner_confir
     assert host_changes(app).version("ada@x.y") == before + 1
 
 
+async def test_a_hosts_first_terminal_wait_wakes_its_owners_wait(
+    world: TerminalWorld,
+) -> None:
+    """Ready is the relay's memory: the wait that makes it moves the owner's version."""
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    since = host_changes(app).version("ada@x.y")
+    changes = f"{wire_terminals.TERMINAL_HOSTS_CHANGES_PATH}?since={since}&wait_sec=20"
+    held = asyncio.ensure_future(
+        world.call("GET", changes, headers=world.browser(cookie)),
+    )
+
+    await world.wait()
+
+    answered = await asyncio.wait_for(held, 10)
+    assert from_plain(answered.json(), dict[str, int])["version"] == since + 1
+    listed = await world.call(
+        "GET",
+        wire_terminals.TERMINAL_HOSTS_PATH,
+        headers=world.browser(cookie),
+    )
+    hosts = from_plain(
+        from_plain(listed.json(), dict[str, object])["hosts"],
+        list[dict[str, object]],
+    )
+    assert [host["terminal_ready"] for host in hosts] == [True]
+    await world.wait()
+    assert host_changes(app).version("ada@x.y") == since + 1
+
+
+async def test_the_presence_sweep_lets_a_silent_host_go_and_a_heartbeat_brings_it_back(
+    world: TerminalWorld,
+) -> None:
+    """The sweep writes it offline once and tells its owner; its next beat re-claims it."""
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    async with world.store.engine.acquire() as conn:
+        await conn.execute(
+            "UPDATE hosts SET last_heartbeat = now() - make_interval(secs => $2) "
+            "WHERE id = $1",
+            world.host_id,
+            OFFLINE_AFTER_SEC + 1,
+        )
+    since = host_changes(app).version("ada@x.y")
+    sweep = HostPresence(
+        engine=world.store.engine,
+        changes=host_changes(app),
+        terminals=terminal_relay(app),
+    )
+
+    await sweep.sweep()
+    await sweep.sweep()
+
+    assert await _instance_and_status(world, cookie) == (None, "offline")
+    assert host_changes(app).version("ada@x.y") == since + 1
+    beat = await world.call(
+        "POST",
+        HEARTBEAT_PATH.format(host_id=world.host_id),
+        headers=world.host_headers(),
+        body={"instance": str(TERMINAL_INSTANCE), "daemon_version": "t"},
+    )
+    assert beat.status_code == 200, beat.text
+    assert await _instance_and_status(world, cookie) == (TERMINAL_INSTANCE, "online")
+    assert host_changes(app).version("ada@x.y") == since + 2
+
+
+async def test_the_presence_sweep_tells_the_owner_a_terminal_lease_ran_out(
+    world: TerminalWorld,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    relay = terminal_relay(app)
+    monkeypatch.setattr(relay, "lapsed", lambda: [world.host_id])
+    since = host_changes(app).version("ada@x.y")
+
+    await HostPresence(
+        engine=world.store.engine,
+        changes=host_changes(app),
+        terminals=relay,
+    ).sweep()
+
+    assert host_changes(app).version("ada@x.y") == since + 1
+    assert await _instance_and_status(world, cookie) == (TERMINAL_INSTANCE, "online")
+
+
+async def test_a_daemon_that_left_lets_its_host_go_unless_another_instance_holds_it(
+    world: TerminalWorld,
+) -> None:
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    since = host_changes(app).version("ada@x.y")
+    newer = uuid.uuid4()
+    async with world.store.engine.acquire() as conn:
+        await conn.execute(
+            "UPDATE hosts SET daemon_instance = $2 WHERE id = $1",
+            world.host_id,
+            newer,
+        )
+
+    await daemon_left(
+        world.store.engine,
+        host_changes(app),
+        world.host_id,
+        instance=TERMINAL_INSTANCE,
+    )
+
+    assert await _instance_and_status(world, cookie) == (newer, "online")
+    assert host_changes(app).version("ada@x.y") == since
+    await daemon_left(
+        world.store.engine,
+        host_changes(app),
+        world.host_id,
+        instance=newer,
+    )
+    assert await _instance_and_status(world, cookie) == (None, "offline")
+    assert host_changes(app).version("ada@x.y") == since + 1
+
+
+async def test_the_listing_says_when_each_host_was_last_seen(
+    world: TerminalWorld,
+) -> None:
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    async with world.store.engine.acquire() as conn:
+        seen = await conn.fetchval(
+            "SELECT last_heartbeat FROM hosts WHERE id = $1",
+            world.host_id,
+        )
+
+    (host,) = from_plain(
+        from_plain(
+            (
+                await world.call(
+                    "GET",
+                    wire_terminals.TERMINAL_HOSTS_PATH,
+                    headers=world.browser(cookie),
+                )
+            ).json(),
+            dict[str, object],
+        )["hosts"],
+        list[dict[str, object]],
+    )
+    assert datetime.fromisoformat(from_plain(host["last_seen"], str)) == seen
+
+
+async def _instance_and_status(
+    world: TerminalWorld,
+    cookie: str,
+) -> tuple[uuid.UUID | None, object]:
+    """Return the host's stored daemon instance and the status its listing says."""
+    async with world.store.engine.acquire() as conn:
+        instance = await conn.fetchval(
+            "SELECT daemon_instance FROM hosts WHERE id = $1",
+            world.host_id,
+        )
+    listed = await world.call(
+        "GET",
+        wire_terminals.TERMINAL_HOSTS_PATH,
+        headers=world.browser(cookie),
+    )
+    (host,) = from_plain(
+        from_plain(listed.json(), dict[str, object])["hosts"],
+        list[dict[str, object]],
+    )
+    return from_plain(instance, uuid.UUID, default=None), host["status"]
+
+
 async def test_every_terminal_route_and_both_sockets_refuse_a_server_without_auth(
     world: TerminalWorld,
     monkeypatch: pytest.MonkeyPatch,
@@ -804,6 +1018,194 @@ async def test_the_sweep_ends_a_terminal_whose_owner_is_no_longer_a_writer(
     await relay.sweep()
 
     assert relay.terminal(terminal_id) is None
+
+
+async def test_a_browser_signed_out_types_no_more_into_its_shell(
+    world: TerminalWorld,
+) -> None:
+    """A sign-out ends the browser's socket at the next sweep; the shell waits for her.
+
+    ``auth.end_session`` refuses every cookie signed before it on each route and
+    socket, and a tool connection's sweep asks its browser again; so does this one.
+    """
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    await world.wait()
+    terminal_id, ticket = _opened(await world.open(cookie))
+    browser, daemon, tasks = await _connected(world, cookie, terminal_id, ticket)
+    browser.push(Frame.INPUT, b"before\n")
+    assert await daemon.frame() == (Frame.INPUT, b"before\n")
+    relay = terminal_relay(app)
+    await relay.sweep()
+    async with world.store.engine.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET session_generation = session_generation + 1 "
+            "WHERE id = $1",
+            ada,
+        )
+
+    await relay.sweep()
+    browser.push(Frame.INPUT, b"id\n")
+    typed = [payload for kind, payload in await daemon.sent() if kind is Frame.INPUT]
+    daemon.leave()
+    browser.leave()
+    await asyncio.gather(*tasks)
+
+    assert typed == []
+    assert await browser.close_code() == wire_terminals.CLOSE_REFUSED
+    term = relay.terminal(terminal_id)
+    assert term is not None
+    assert term.browser is None
+
+
+async def test_a_signed_out_browsers_direct_link_is_taken_back_from_the_daemon(
+    world: TerminalWorld,
+) -> None:
+    """The sweep that closes a signed-out browser sends the daemon ``ROUTE`` relay.
+
+    Input also comes on a direct (WebRTC) channel the browser negotiated over this
+    socket; the daemon drops it on ``ROUTE`` relay, as a new attach sends
+    (``terminal_direct.DirectRouter._return_to_relay``).
+    """
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    await world.wait()
+    terminal_id, ticket = _opened(await world.open(cookie))
+    browser, daemon, tasks = await _connected(world, cookie, terminal_id, ticket)
+    browser.push(Frame.INPUT, b"before\n")
+    assert await daemon.frame() == (Frame.INPUT, b"before\n")
+    async with world.store.engine.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET session_generation = session_generation + 1 "
+            "WHERE id = $1",
+            ada,
+        )
+
+    await terminal_relay(app).sweep()
+    told = await daemon.sent()
+    daemon.leave()
+    browser.leave()
+    await asyncio.gather(*tasks)
+
+    assert await browser.close_code() == wire_terminals.CLOSE_REFUSED
+    assert [
+        wire_terminals.decode_route(payload)[0]
+        for kind, payload in told
+        if kind is Frame.ROUTE
+    ] == [wire_terminals.ROUTE_RELAY]
+
+
+async def test_a_stalled_daemon_delays_no_browser_close(world: TerminalWorld) -> None:
+    """The leaving browser is closed while its ROUTE still waits on the daemon's socket."""
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    await world.wait()
+    terminal_id, ticket = _opened(await world.open(cookie))
+    browser = _browser_peer(world, cookie, terminal_id)
+    daemon = _HeldPeer(
+        wire_terminals.HOST_TERMINAL_WS_PATH.format(
+            host_id=world.host_id,
+            terminal_id=terminal_id,
+        ),
+        {"Authorization": f"Bearer {world.credential}"},
+        hold="websocket.send",
+    )
+    tasks = [
+        asyncio.create_task(_run_browser(browser, terminal_id)),
+        asyncio.create_task(_run_host(daemon, world, terminal_id)),
+    ]
+    browser.push(Frame.ATTACH, _attach(ticket))
+    assert (await browser.frame())[0] is Frame.ACK
+    browser.push(Frame.INPUT, b"before\n")
+    assert await daemon.frame() == (Frame.INPUT, b"before\n")
+    daemon.holding = True
+
+    # A second ATTACH breaks the protocol, so the route leaves its loop.
+    browser.push(Frame.ATTACH, _attach(ticket))
+    try:
+        code = await asyncio.wait_for(browser.close_code(), 0.5)
+    except TimeoutError:
+        code = None
+    daemon.release.set()
+    await tasks[0]
+    told = await daemon.sent()
+    daemon.leave()
+    await tasks[1]
+
+    assert code == wire_terminals.CLOSE_REFUSED
+    assert [
+        wire_terminals.decode_route(payload)[0]
+        for kind, payload in told
+        if kind is Frame.ROUTE
+    ] == [wire_terminals.ROUTE_RELAY]
+
+
+async def test_a_browser_whose_socket_left_has_its_direct_link_taken_back(
+    world: TerminalWorld,
+) -> None:
+    """A client that drops its socket and keeps its direct channel types no more.
+
+    Attached to nothing, it is asked no sign-in; its socket's leaving itself sends the
+    daemon ``ROUTE`` relay, on which the daemon drops the channel.
+    """
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    await world.wait()
+    terminal_id, ticket = _opened(await world.open(cookie))
+    browser, daemon, tasks = await _connected(world, cookie, terminal_id, ticket)
+    browser.push(Frame.INPUT, b"before\n")
+    assert await daemon.frame() == (Frame.INPUT, b"before\n")
+
+    browser.leave()
+    await tasks[0]
+    told = await daemon.sent()
+    term = terminal_relay(app).terminal(terminal_id)
+    daemon.leave()
+    await tasks[1]
+
+    assert term is not None
+    assert term.browser is None
+    assert [
+        wire_terminals.decode_route(payload)[0]
+        for kind, payload in told
+        if kind is Frame.ROUTE
+    ] == [wire_terminals.ROUTE_RELAY]
+
+
+async def test_the_host_socket_refuses_another_hosts_credential(
+    world: TerminalWorld,
+) -> None:
+    """Bob's live host credential on ada's host closes refused and claims nothing."""
+    ada = await world.person("ada@x.y")
+    cookie = world.cookie(ada)
+    await world.join(cookie)
+    await world.wait()
+    hers = world.host_id
+    terminal_id, _ = _opened(await world.open(cookie))
+    await world.join(world.cookie(await world.person("bob@x.y")), name="bobs")
+    peer = _Peer(
+        wire_terminals.HOST_TERMINAL_WS_PATH.format(
+            host_id=hers,
+            terminal_id=terminal_id,
+        ),
+        {"Authorization": f"Bearer {world.credential}"},
+    )
+
+    await terminal_routes.terminal_daemon_socket(
+        peer.websocket,
+        hers,
+        terminal_id,
+        TERMINAL_INSTANCE,
+    )
+
+    assert await peer.close_code() == wire_terminals.CLOSE_REFUSED
+    term = terminal_relay(app).terminal(terminal_id)
+    assert term is not None
+    assert term.daemon is None
 
 
 async def test_a_wait_is_clamped_to_its_ceiling_and_needs_the_current_instance(

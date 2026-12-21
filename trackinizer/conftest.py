@@ -56,6 +56,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from functools import cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Self, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -79,6 +80,7 @@ from trackinizer.lib.testing.resources import (
     pytest_configure,
 )
 from trackinizer.mock_test_support import MockConnection
+from trackinizer.server import auth
 from trackinizer.server.access_policy import AccessDeniedError
 from trackinizer.server.api.addons_routes import attach_deployment
 from trackinizer.server.auth import BOOTSTRAP_ADMIN_ENV, BOOTSTRAP_TOKEN_FILE_ENV
@@ -126,6 +128,23 @@ def isolate_bootstrap_environment() -> Iterator[None]:
         yield
 
 
+@pytest.fixture
+def cheap_scrypt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hash secrets at the least scrypt cost, for a test whose subject is not key strength.
+
+    A hash at the server's work factor costs ~40 ms, and :func:`auth.verify_secret` reads
+    the cost from the hash, so every hash and check stays real. The miss sentinel is
+    cached per process, so the test gets its own: one hashed cheaply here would make
+    every later miss in the process cheap too.
+    """
+    monkeypatch.setattr(auth, "_SCRYPT_N", 2)
+    monkeypatch.setattr(
+        auth,
+        "_dummy_verify_hash",
+        cache(auth._dummy_verify_hash.__wrapped__),  # noqa: SLF001 -- The per-process sentinel this fixture isolates.
+    )
+
+
 def make_conn() -> MockConnection:
     """Build an ``AsyncMock`` connection with permissive default returns.
 
@@ -154,6 +173,7 @@ def make_conn() -> MockConnection:
                 "new_agent": old_agent + agent,
                 "new_resource": old_resource + resource,
                 "current_subscribers": list[str](),
+                "filed": False,
             }
         if field_queue:
             return field_queue.pop(0)
@@ -407,6 +427,15 @@ class RecordingPolicy:
         if self.deny_writes:
             raise AccessDeniedError("The row's write grant excludes the caller.")
 
+    async def chat_reader_groups(
+        self,
+        conn: Conn,
+        *,
+        conversation: uuid.UUID,
+    ) -> dict[str, frozenset[str]]:
+        self._called(conn, "chat_reader_groups", conversation)
+        return {}
+
     async def on_create(
         self,
         conn: Conn,
@@ -438,6 +467,16 @@ class RecordingPolicy:
         resource: Resource,
     ) -> None:
         self._called(conn, "on_audience", (principal, resource))
+
+    async def on_purge(
+        self,
+        conn: Conn,
+        *,
+        resource: Resource,
+        actor: str,
+        api_key_id: uuid.UUID | None,
+    ) -> None:
+        self._called(conn, "on_purge", (resource, actor, api_key_id))
 
     def of(self, name: str) -> list[object]:
         """Return the recorded arguments of every call to ``name``, in order."""

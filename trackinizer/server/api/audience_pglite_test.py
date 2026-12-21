@@ -208,7 +208,18 @@ async def _session_audience(store: Store, session_id: uuid.UUID) -> str:
     return from_plain(found, str)
 
 
-@pytest.mark.parametrize("route", ["parts", "records", "turns", "usage", "download"])
+@pytest.mark.parametrize(
+    "route",
+    [
+        "parts",
+        "records",
+        "turns",
+        "history?of=lines",
+        "history?of=tasks",
+        "usage",
+        "download",
+    ],
+)
 async def test_an_open_reader_is_refused_a_staff_sessions_transcript(
     pglite_route_client: _Client,
     hidden: _Hidden,
@@ -226,8 +237,9 @@ async def test_an_open_reader_is_refused_a_staff_sessions_transcript(
 
     assert refusals == [{"code": "session_audience", "audience": "staff"}] * 3
     assert allowed.status_code == 200
-    # A part list and a usage total name no line, so only the others carry the canary.
-    assert route in {"parts", "usage"} or _CANARY in allowed.text
+    # A part list, a usage total and a session's tasks name no line, so only the others
+    # carry the canary.
+    assert route in {"parts", "usage", "history?of=tasks"} or _CANARY in allowed.text
 
 
 async def test_the_key_that_opened_a_staff_session_reads_appends_and_ends_it(
@@ -540,10 +552,11 @@ async def test_the_audience_of_each_session_is_read_by_id(
 async def staff_owner(
     pglite_route_client: _Client,
     monkeypatch: pytest.MonkeyPatch,
+    cheap_scrypt: None,
 ) -> None:
     """Seed the staff user whose keys the tests below present, and serve as staff."""
+    del cheap_scrypt
     _, store = pglite_route_client
-    monkeypatch.setattr("trackinizer.server.auth._SCRYPT_N", 2)
     patch_state(monkeypatch, "config", Config(staff=(STAFF_USER.email,)))
     async with store.engine.acquire() as conn:
         await conn.execute(

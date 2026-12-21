@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock
 import itertools
 import logging
 import os
+import secrets
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
@@ -131,14 +132,11 @@ class TestHashSecret:
         assert auth._b64encode(raw) == encoded
         assert auth._b64decode(encoded) == raw
 
-    def test_distinct_hashes_for_same_secret(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
+    @pytest.mark.usefixtures("cheap_scrypt")
+    def test_distinct_hashes_for_same_secret(self) -> None:
         # Salts must randomize per call; two hashes of the same input
         # must differ -- otherwise the hash leaks a fingerprint. The work factor is
         # no part of that, and four hashes at the server's cost 0.11 s on x86.
-        monkeypatch.setattr(auth, "_SCRYPT_N", 16)
         a = hash_secret("hunter2")
         b = hash_secret("hunter2")
         assert a != b
@@ -1077,17 +1075,6 @@ class TestCurrentUserNoAuth:
 # ---- audiences ------------------------------------------------------------
 
 
-@pytest.fixture
-def cheap_scrypt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep hashing real without production cost or a process-shared sentinel."""
-    monkeypatch.setattr(auth, "_SCRYPT_N", 2)
-    monkeypatch.setattr(
-        auth,
-        "_dummy_verify_hash",
-        cache(auth._dummy_verify_hash.__wrapped__),
-    )
-
-
 async def _bearer_identity(
     *,
     email: str,
@@ -1299,9 +1286,8 @@ class TestPageAccount:
         assert refused.value.status_code == 409
         assert refused.value.detail == {
             "code": "other_account",
-            "message": "Nothing was sent: this page was read as ada@example.com, "
-            "and you are signed in as sam@example.com now. Reload it to see "
-            "sam@example.com's.",
+            "message": "Nothing was sent. This page was open for ada@example.com. "
+            "Reload to continue as sam@example.com.",
         }
 
     @pytest.mark.asyncio
@@ -1350,9 +1336,8 @@ class TestPageAccount:
         assert refused.value.status_code == 409
         assert refused.value.detail == {
             "code": "other_account",
-            "message": "Nothing was sent: this page was read as another account, "
-            "and you are signed in as sam@example.com now. Reload it to see "
-            "sam@example.com's.",
+            "message": "Nothing was sent. This page was open for another account. "
+            "Reload to continue as sam@example.com.",
         }
 
 
@@ -1440,6 +1425,47 @@ async def _let_through(
 
 class TestProcessKeyRoutes:
     """A process key reaches only what its process calls, for its own session's tree."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cheap_scrypt")
+    @pytest.mark.parametrize(
+        ("path", "allowed"),
+        [("/api/inquiries/batch", True), ("/api/messages", False)],
+    )
+    async def test_foreground_bearer_reaches_records_only(
+        self,
+        path: str,
+        *,
+        allowed: bool,
+    ) -> None:
+        secret = f"enr_run_{uuid.uuid4().hex}"
+        engine = FakeEngine()
+        process_id = uuid.UUID(int=7)
+        engine.conn.fetch.return_value = [
+            _row(
+                secret_hash=hash_secret(secret),
+                process=True,
+                name=process_key_name(process_id, session_id=_OWN_SESSION),
+            ),
+        ]
+        request = _request_with(
+            engine,
+            f"Bearer {secret}",
+            method="POST",
+            route=dict(iter_route_leaves(_served_app()))[path],
+        )
+
+        if allowed:
+            identity = await current_user(request)
+            assert identity.process == ProcessKey(
+                process_id=process_id,
+                session_id=_OWN_SESSION,
+                host_id=None,
+            )
+        else:
+            with pytest.raises(HTTPException) as raised:
+                _ = await current_user(request)
+            assert raised.value.status_code == 403
 
     @pytest.mark.asyncio
     async def test_every_route_of_the_server_refuses_it_unless_listed(self) -> None:
@@ -2952,7 +2978,7 @@ class TestCreateApiKey:
     async def test_rejects_role_above_ceiling(self) -> None:
         conn = make_conn()
         conn.fetchval = AsyncMock(return_value="writer")
-        with pytest.raises(RoleCeilingError):
+        with pytest.raises(RoleCeilingError, match=r"'admin'.*'writer'"):
             await create_api_key(
                 cast(Conn, conn),
                 user_id=uuid.uuid4(),
@@ -3413,16 +3439,15 @@ class TestCredentialEdges:
     @pytest.mark.asyncio
     async def test_a_cache_hit_without_a_key_is_refused(self) -> None:
         store = Store(cast(DatabaseEngine, FakeEngine()))
-        with pytest.raises(ValueError, match="key_id is not None"):
+        with pytest.raises(
+            ValueError,
+            match=r"^Cached bearer identity has no API key id\.$",
+        ):
             await auth._bump_last_used(store, None)
 
 
 class TestProcessKeys:
     """A key minted for an agent process is found again by the name holding its id."""
-
-    @pytest.fixture
-    def cheap_scrypt(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("trackinizer.server.auth._SCRYPT_N", 2)
 
     async def _keys(
         self,
@@ -3528,6 +3553,42 @@ class TestProcessKeys:
 
         assert found == [True, True, False, False]
 
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("cheap_scrypt")
+    async def test_foreground_key_uses_a_server_generated_prefix(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        engine = FakeEngine()
+        engine.conn.fetchval.return_value = "writer"
+        entropy = MagicMock(wraps=secrets.token_urlsafe)
+        monkeypatch.setattr(secrets, "token_urlsafe", entropy)
+        user = uuid.UUID(int=7)
+        name = process_key_name(uuid.UUID(int=8), session_id=_OWN_SESSION)
+
+        _, secret, prefix, role = await create_api_key(
+            engine.conn,
+            user_id=user,
+            name=name,
+            ceiling="writer",
+            foreground=True,
+        )
+
+        assert secret.startswith("enr_run_")
+        assert len(secret.removeprefix("enr_run_")) == 43
+        assert prefix == secret[:TOKEN_PREFIX_LEN]
+        assert role == "writer"
+        entropy.assert_called_once_with(32)
+        (write,) = engine.conn.execute.await_args_list
+        assert write.args[0] == (
+            "INSERT INTO api_keys "
+            "(id, user_id, name, secret_hash, prefix, role, open_into, host_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+        )
+        stored_hash = cast(str, write.args[4])
+        assert verify_secret(secret, stored_hash)
+        assert write.args[2:] == (user, name, stored_hash, prefix, role, None, None)
+
     def test_the_name_holds_the_process_and_its_session(self) -> None:
         process = uuid.UUID(int=7)
         assert (
@@ -3544,6 +3605,7 @@ class TestProcessKeys:
             "SELECT 1 FROM api_keys AS credential "
             "WHERE starts_with(credential.name, $1) AND ",
             PROCESS_KEY_SQL,
+            " AND credential.host_id IS NOT NULL",
         )
         engine = ExchangeEngine(
             *(

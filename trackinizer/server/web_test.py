@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,8 @@ from starlette.datastructures import State
 
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Awaitable, Callable
+
     import asyncpg
 
     from trackinizer.mock_test_support import MockCall
@@ -45,14 +48,15 @@ from trackinizer.conftest import FakeEngine, make_conn, make_store, new_uuid
 from trackinizer.lib.postgres import Conn
 from trackinizer.mock_test_support import AsyncMockProtocol
 from trackinizer.sagent.journal.types import AgentMessage, stored_names
-from trackinizer.server import web
-from trackinizer.server.access_policy import Principal
+from trackinizer.server import auth, web
+from trackinizer.server.access_policy import DefaultPolicy, Principal
 from trackinizer.server.api import auth_routes
 from trackinizer.server.api._deps import get_store
 from trackinizer.server.api.query import get_inquiry_route
 from trackinizer.server.audience import SessionReader
 from trackinizer.server.auth import AuthIdentity, current_user
 from trackinizer.server.config import Config
+from trackinizer.server.host_changes import HostChanges
 from trackinizer.server.route_iter import iter_routes, registered_paths
 from trackinizer.server.store.search import SessionSearchHit
 from trackinizer.server.store.session_feed import WHOLE_FEED, CanvasAgents, FeedScope
@@ -127,6 +131,7 @@ _EDGE_RELATIONS: Final = frozenset(
 @dataclass(slots=True, kw_only=True)
 class _FeedStore:
     engine: FakeEngine = field(default_factory=FakeEngine)
+    access_policy: DefaultPolicy = field(default_factory=DefaultPolicy)
     read_feed: AsyncMockProtocol[list[FeedEvent]] = field(
         default_factory=lambda: cast(AsyncMockProtocol[list[FeedEvent]], AsyncMock()),
     )
@@ -148,6 +153,7 @@ class _FeedStore:
 class _State:
     store: object
     engine: object
+    host_changes: HostChanges = field(default_factory=HostChanges)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -291,9 +297,12 @@ class TestQueryHelpers:
         # ``title:`` with no pattern is almost certainly a user typo;
         # silently dropping the prefix and ILIKE-matching ``%title:%``
         # masks intent. Surface a ValueError so the route returns 400.
-        with pytest.raises(ValueError, match="empty"):
+        with pytest.raises(ValueError, match="Enter a search term after 'title:'"):
             web._parse_query("title:")
-        with pytest.raises(ValueError, match="empty"):
+        with pytest.raises(
+            ValueError,
+            match="Enter a search term after 'description:'",
+        ):
             web._parse_query("description:")
 
     def test_parse_query_skips_an_empty_quoted_token(self) -> None:
@@ -324,7 +333,7 @@ class TestQueryHelpers:
         assert params == ["%hello%", "re.*"]
 
     def test_build_term_clause_rejects_invalid_regex(self) -> None:
-        with pytest.raises(ValueError, match="invalid regex"):
+        with pytest.raises(ValueError, match="Check the regular expression for title"):
             web._build_term_clause([("title", "[unclosed")])
 
     def test_bare_token_escapes_ilike_wildcards(self) -> None:
@@ -996,11 +1005,66 @@ class TestRoutes:
             assert engine.conn.fetch.call_args_list[-2].args[1] == limit
 
     @pytest.mark.asyncio
+    async def test_subscribe_ends_once_its_caller_signs_out(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        engine = FakeEngine()
+        engine.conn.fetchval = AsyncMock(return_value=True)
+        streamed: dict[str, object] = {}
+        monkeypatch.setattr(web, "iter_sse_events", partial(_streamed, streamed))
+        request = _request(_store(engine), engine)
+        _ = await web.web_subscribe(cast(Request, request), identity=_TEST_IDENTITY)
+        is_active = cast("Callable[[], Awaitable[bool]]", streamed["is_active"])
+
+        monkeypatch.setattr(
+            auth,
+            "request_user",
+            AsyncMock(return_value=_TEST_IDENTITY),
+        )
+        before = await is_active()
+        monkeypatch.setattr(
+            auth,
+            "request_user",
+            AsyncMock(side_effect=HTTPException(status_code=401)),
+        )
+
+        assert (before, await is_active()) == (True, False)
+
+    @pytest.mark.asyncio
+    async def test_subscribe_carries_the_callers_host_changes_alone(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The stream follows the caller's own host list, and no other account's."""
+        engine = FakeEngine()
+        streamed: dict[str, object] = {}
+        monkeypatch.setattr(web, "iter_sse_events", partial(_streamed, streamed))
+        request = _request(_store(engine), engine)
+        _ = await web.web_subscribe(cast(Request, request), identity=_TEST_IDENTITY)
+        hosts = cast("AsyncGenerator[int] | None", streamed.get("hosts"))
+        assert hosts is not None
+        changes = request.app.state.host_changes
+
+        changes.bump("someone-else@example.com")
+        changes.bump(_TEST_IDENTITY.email)
+        changes.bump(_TEST_IDENTITY.email)
+
+        async with asyncio.timeout(5):
+            assert await anext(hosts) == changes.version(_TEST_IDENTITY.email)
+        assert changes.version(_TEST_IDENTITY.email) != changes.version(
+            "someone-else@example.com",
+        )
+        await hosts.aclose()
+
+    @pytest.mark.asyncio
     async def test_subscribe_streams_sse(self) -> None:
         engine = FakeEngine()
+        # The database says the viewer reads the row.
+        engine.conn.fetchval = AsyncMock(return_value=True)
         subject_id = new_uuid()
         engine.listen_messages = [json.dumps({"id": str(subject_id)})]
-        request = _request(object(), engine)
+        request = _request(_store(engine), engine)
         response = await web.web_subscribe(
             cast(Request, request),
             identity=_TEST_IDENTITY,
@@ -1020,14 +1084,15 @@ class TestRoutes:
         self,
     ) -> None:
         engine = FakeEngine()
-        # The database says the viewer reads the session, once they hold its audience.
+        # The database says the viewer reads the row, and the session once they hold
+        # its audience.
         engine.conn.fetchval = AsyncMock(return_value=True)
         hidden, shown = new_uuid(), new_uuid()
         engine.listen_messages = [
             json.dumps({"id": str(hidden), "audience": "staff"}),
             json.dumps({"id": str(shown)}),
         ]
-        request = _request(object(), engine)
+        request = _request(_store(engine), engine)
 
         async def relayed(audiences: frozenset[str]) -> list[str | bytes | memoryview]:
             response = await web.web_subscribe(
@@ -1103,13 +1168,14 @@ class TestRoutes:
     @pytest.mark.asyncio
     async def test_subscribe_skips_undecodable_payloads(self) -> None:
         engine = FakeEngine()
+        engine.conn.fetchval = AsyncMock(return_value=True)
         good_id = new_uuid()
         engine.listen_messages = [
             "not-json",
             json.dumps({"no_id_field": True}),
             json.dumps({"id": str(good_id)}),
         ]
-        request = _request(object(), engine)
+        request = _request(_store(engine), engine)
         response = await web.web_subscribe(
             cast(Request, request),
             identity=_TEST_IDENTITY,
@@ -1729,7 +1795,7 @@ class TestRouteBounds:
         body = from_plain(r.json(), dict[str, object])
         detail = body["detail"]
         assert isinstance(detail, str)
-        assert "empty" in detail
+        assert detail == "Enter a search term after 'title:'."
 
     def test_search_returns_only_the_named_fields(self) -> None:
         # Each hit is a whole row, description included; the palette shows a
@@ -3407,7 +3473,7 @@ async def test_a_focus_by_number_the_reader_may_not_read_is_left_out(
     [
         (0, 400, "hops must be in [1, 3]"),
         (4, 400, "hops must be in [1, 3]"),
-        (2, 404, "focus not found"),
+        (2, 404, "No matching records found."),
     ],
 )
 async def test_focused_graph_rejects_bad_hops_and_missing_focus_without_fetching_nodes(
@@ -3462,6 +3528,17 @@ def _neighbourhood_call(mock: AsyncMockProtocol[dict[uuid.UUID, int]]) -> MockCa
     mock.assert_awaited_once()
     assert mock.await_args is not None
     return mock.await_args
+
+
+def _streamed(
+    streamed: dict[str, object],
+    engine: object,
+    **kwargs: object,
+) -> list[bytes]:
+    """Stand in for a stream: note what it was handed, and send nothing."""
+    del engine
+    streamed.update(kwargs)
+    return []
 
 
 if __name__ == "__main__":

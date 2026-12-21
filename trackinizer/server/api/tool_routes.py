@@ -30,16 +30,19 @@ from fastapi import APIRouter, HTTPException, WebSocket
 from trackinizer.server import auth
 from trackinizer.server.api._deps import (
     auth_is_disabled,
+    get_host_changes,
     get_tool_line_bytes,
     get_tool_relay,
 )
 from trackinizer.server.api._origin import is_strictly_same_origin
 from trackinizer.server.api._routes_shared import request_engine, require_instance
+from trackinizer.server.api.daemon_routes import daemon_left
+from trackinizer.server.api.session_identity import still_signed_in
 from trackinizer.server.api.terminal_routes import StarletteSocket
 from trackinizer.server.api.tool_access import tool_access
 from trackinizer.server.host_auth import request_host
 from trackinizer.server.terminals import SocketClosedError
-from trackinizer.server.tool_lines import GatedCall, ToolLines, authorize
+from trackinizer.server.tool_lines import GatedCall, ToolLines, Verdict, authorize
 from trackinizer.server.tool_relay import (
     Inbound,
     ToolConnection,
@@ -146,15 +149,14 @@ async def tools_agent_socket(websocket: WebSocket, name: str) -> None:
                 host=name,
                 line_bytes=get_tool_line_bytes(websocket),
                 relay=relay,
+                browser=api_key_id is None,
             ),
         )
     except ToolConnectionUnavailableError:
         await _refuse(
             socket,
             wire_terminals.CLOSE_DAEMON_LOST,
-            close_reason(
-                f"{name} has no connected tools daemon; connect or upgrade its host",
-            ),
+            close_reason(f"Reconnect {name} to use its tools."),
             socket_name="agent",
             host=name,
         )
@@ -163,14 +165,14 @@ async def tools_agent_socket(websocket: WebSocket, name: str) -> None:
         await _refuse(
             socket,
             wire_terminals.CLOSE_REFUSED,
-            f"{name} holds its {busy.limit} tool clients",
+            f"{name} has reached its limit of {busy.limit} tool connections.",
             socket_name="agent",
             host=name,
         )
         return
     if api_key_id is None:
         # Before the first await: the sweep may ask it from then on.
-        connection.signed_in = partial(_still_signed_in, websocket, asker=owner)
+        connection.signed_in = partial(still_signed_in, websocket, identity=identity)
     _logger.info(
         "tool connection opened: connection=%s host=%s host_id=%s asker=%s key=%s",
         connection.id,
@@ -185,6 +187,8 @@ async def tools_agent_socket(websocket: WebSocket, name: str) -> None:
 @router.websocket(HOST_TOOLS_MUX_PATH)
 async def tools_daemon_mux(websocket: WebSocket, host_id: UUID, instance: UUID) -> None:
     """Serve the current daemon's shared tools socket.
+
+    Its closing lets the host go, as a release does, unless another instance holds it.
 
     Args:
       websocket: The outbound link, authenticated by its host bearer.
@@ -222,6 +226,13 @@ async def tools_daemon_mux(websocket: WebSocket, host_id: UUID, instance: UUID) 
         await refuse(wire_terminals.CLOSE_REFUSED, "invalid daemon tool frame")
     else:
         if served:
+            # Not when the server stops: that cancels the serve, which returns nothing.
+            await daemon_left(
+                request_engine(websocket),
+                get_host_changes(websocket),
+                host_id,
+                instance=instance,
+            )
             await socket.close(wire_terminals.CLOSE_ENDED)
         else:
             await refuse(
@@ -234,25 +245,41 @@ async def tools_daemon_mux(websocket: WebSocket, host_id: UUID, instance: UUID) 
 # which only that user's own key or browser may ask for, as only they may open a
 # terminal there. A refusal of who is asking says no more than the forbidden one; one of
 # the host says what to do about it.
-_FORBIDDEN: Final = "tools are not available here"
+_FORBIDDEN: Final = "Tools are unavailable."
 _REFUSED: Final[Mapping[Check, str]] = {
-    "host": "no host {name} of yours",
-    "credential": "host {name} is revoked; connect it again",
-    "confirmed": "host {name} is not confirmed; confirm it first",
-    "tools": "{name} serves no tools: update its host, or drop --no-exec",
+    "host": "Host {name} not found.",
+    "credential": "Reconnect {name} to restore access.",
+    "confirmed": "Open Hosts and allow {name}.",
+    "tools": "{name} serves no tools. Update its host or reconnect without --no-exec.",
 }
+
+
+def _authorize(call: GatedCall, *, browser: bool) -> Verdict:
+    if call.tool == "Media" and not browser:
+        return Verdict(
+            outcome="deny",
+            reason="Media previews require a signed-in browser.",
+        )
+    return authorize(call)
 
 
 # Never a line's text: an argument may hold a secret, and a log is read more widely
 # than the session. A field the agent chose is quoted, so no line it sends can forge one.
 # A call let through runs on the host until its result or the agent's ack of it; a
 # denied one never reaches it.
-def _gated(*, asker: str, host: str, line_bytes: int, relay: ToolRelay) -> Inbound:
+def _gated(
+    *,
+    asker: str,
+    host: str,
+    line_bytes: int,
+    relay: ToolRelay,
+    browser: bool,
+) -> Inbound:
     """Return the check of one tool connection's agent socket: read, log each call, then let through."""
     lines = ToolLines(
         asker=asker,
         host=host,
-        authorize=authorize,
+        authorize=partial(_authorize, browser=browser),
         line_bytes=line_bytes,
     )
 
@@ -363,19 +390,4 @@ def _own_browser(websocket: WebSocket, *, email: str) -> bool:
         not auth_is_disabled(websocket)
         and is_strictly_same_origin(websocket)
         and not is_service_address(email)
-    )
-
-
-# Asked by each sweep of a browser's tool connection, as a key's is asked whether the key
-# still lives: its cookie, read again, may have expired or be another person's now.
-async def _still_signed_in(websocket: WebSocket, *, asker: str) -> bool:
-    """Whether the socket's browser, authenticated again, is still the asker's own."""
-    try:
-        identity = await auth.request_user(websocket)
-    except HTTPException:
-        return False
-    return (
-        identity.api_key_id is None
-        and identity.email.lower() == asker
-        and _own_browser(websocket, email=identity.email)
     )

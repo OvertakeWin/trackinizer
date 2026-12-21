@@ -105,6 +105,16 @@ class _RecordingPolicy:
         self.calls.append(("read_filter", None))
         return "FALSE" if self.hide_reads else "TRUE"
 
+    async def chat_reader_groups(
+        self,
+        conn: Conn,
+        *,
+        conversation: uuid.UUID,
+    ) -> dict[str, frozenset[str]]:
+        del conn
+        self.calls.append(("chat_reader_groups", conversation))
+        return {}
+
     async def check(
         self,
         conn: Conn,
@@ -155,6 +165,17 @@ class _RecordingPolicy:
     ) -> None:
         del conn
         self.calls.append(("on_audience", (principal, resource)))
+
+    async def on_purge(
+        self,
+        conn: Conn,
+        *,
+        resource: Resource,
+        actor: str,
+        api_key_id: uuid.UUID | None,
+    ) -> None:
+        del conn
+        self.calls.append(("on_purge", (resource, actor, api_key_id)))
 
     def of(self, name: str) -> list[object]:
         """Return the recorded arguments of every call to ``name``, in order."""

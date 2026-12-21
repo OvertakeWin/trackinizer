@@ -9,7 +9,7 @@ web-facing SSE (``/api/web/subscribe``) and the search routes live in
 from __future__ import annotations
 
 from dataclasses import fields
-from functools import cache
+from functools import cache, partial
 from typing import TYPE_CHECKING, Annotated, Literal, cast, get_args, get_type_hints
 
 import asyncio
@@ -32,13 +32,14 @@ from trackinizer.server.api._routes_shared import (
     parse_seq_ranges,
 )
 from trackinizer.server.api.locks import require_writable
-from trackinizer.server.api.session_access import require_row_purge, require_row_write
+from trackinizer.server.api.session_access import checked_row_writes, require_row_purge
 from trackinizer.server.api.session_identity import (
+    change_pings,
     hidden_session,
     request_principal,
-    session_reader,
+    still_signed_in,
+    transcript_reader,
 )
-from trackinizer.server.audience import TranscriptPings
 from trackinizer.server.auth import AuthIdentity, require_role
 from trackinizer.server.notify import iter_sse_events
 from trackinizer.server.primitives import lookup_kinds
@@ -313,7 +314,7 @@ async def list_inquiries_route(
                     seq_ranges=seq_ranges,
                     filters=filters,
                     edges=edges,
-                    reader=session_reader(request, identity),
+                    reader=await transcript_reader(request, identity),
                     principal=principal,
                 )
         except asyncio.CancelledError:
@@ -556,14 +557,14 @@ async def delete_inquiry_route(
     """
     await require_writable(request, identity, [target_id], include_peers=True)
     await require_row_purge(request, identity, target_id)
-    await require_row_write(request, identity, target_id)
     store = get_store(request)
-    change_id = await store.purge(
-        target_id,
-        api_key_id=identity.api_key_id,
-        actor=req.actor or identity.email,
-        reason=req.reason,
-    )
+    async with checked_row_writes(request, identity, [target_id]):
+        change_id = await store.purge(
+            target_id,
+            api_key_id=identity.api_key_id,
+            actor=req.actor or identity.email,
+            reason=req.reason,
+        )
     return {
         "id": str(target_id),
         "change_id": None if change_id is None else str(change_id),
@@ -581,9 +582,9 @@ async def change_log_stream_route(
     """Stream change ids over SSE.
 
     Shares ``iter_sse_events`` with ``/api/web/subscribe`` so both emit
-    one wire shape; offline catch-up uses ``GET /api/change_log``. A record
-    written to a session's transcript is streamed only to a caller who reads
-    that session.
+    one wire shape; offline catch-up uses ``GET /api/change_log``. A row's id
+    is streamed only to a caller who reads the row, and a record written to a
+    session's transcript only to a caller who reads that session.
 
     Args:
       request: FastAPI request object for middleware access.
@@ -602,10 +603,8 @@ async def change_log_stream_route(
     return StreamingResponse(
         iter_sse_events(
             engine,
-            hears=TranscriptPings(
-                engine=engine,
-                reader=session_reader(request, identity),
-            ).hears,
+            hears=(await change_pings(request, identity)).hears,
+            is_active=partial(still_signed_in, request, identity=identity),
         ),
         media_type="text/event-stream",
     )
@@ -805,7 +804,7 @@ def _snapshot_text_fields() -> frozenset[str]:
 def _require_found[T](value: T | None) -> T:
     """Return ``value`` or raise 404 when it is ``None``."""
     if value is None:
-        raise HTTPException(status_code=404, detail="not found")
+        raise HTTPException(status_code=404, detail="Record not found")
     return value
 
 

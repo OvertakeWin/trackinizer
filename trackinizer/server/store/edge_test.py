@@ -117,7 +117,7 @@ class TestEdge:
         conn = make_conn()
         set_field_row(conn, None)
         store, _engine = make_store(conn)
-        with pytest.raises(NotFoundError, match="edge not found"):
+        with pytest.raises(NotFoundError, match=r"^Link not found\.$"):
             await store.set_edge_annotation(
                 from_id=new_uuid(),
                 to_id=new_uuid(),
@@ -308,7 +308,7 @@ class TestEdgeAnnotationRefusals:
         annotator, _ = make_store(annotated)
         remover, _ = make_store(removed)
 
-        with pytest.raises(ValueError, match=f"Expected old_{column}"):
+        with pytest.raises(ValueError, match=f"^Stored edge {column} must be "):
             await annotator.set_edge_annotation(
                 from_id=new_uuid(),
                 to_id=new_uuid(),
@@ -316,7 +316,7 @@ class TestEdgeAnnotationRefusals:
                 note="n",
                 actor="user",
             )
-        with pytest.raises(ValueError, match=f"Expected {column}"):
+        with pytest.raises(ValueError, match=f"^Stored edge {column} must be "):
             await remover.remove_edge(
                 from_id=new_uuid(),
                 to_id=new_uuid(),

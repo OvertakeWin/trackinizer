@@ -42,7 +42,7 @@ from trackinizer.server.api._routes_shared import (
 )
 from trackinizer.server.api.host_runs_routes import live_sessions, named_runs
 from trackinizer.server.api.hosts_routes import HostName, fetch_hosts
-from trackinizer.server.api.session_identity import request_principal
+from trackinizer.server.api.session_identity import request_principal, still_signed_in
 from trackinizer.server.api.tool_access import serves_tools
 from trackinizer.server.auth import AuthIdentity, require_role
 from trackinizer.server.host_auth import current_host, request_host
@@ -244,6 +244,7 @@ async def list_terminal_hosts_route(
                     oldest=MIN_DAEMON_VERSION,
                 ),
                 "tools": serves_tools(row["facts"]),
+                "last_seen": row["last_heartbeat"],
             },
         )
         for row in mine
@@ -325,7 +326,7 @@ async def confirm_terminal_host_route(
             identity.email,
         )
     if confirmed is None:
-        raise NotFoundError(f"no host {name} of yours")
+        raise NotFoundError(f"Host {name} not found.")
     hosts_changed(request, owner=identity.email)
 
 
@@ -384,7 +385,8 @@ async def terminal_wait_route(
     """Hold until the host has a terminal to open, then return it; else ``null``.
 
     The host's own credential authenticates, as for a heartbeat. The wait is held at
-    most 25 seconds, and its arrival tells the server that the daemon serves terminals.
+    most 25 seconds, and its arrival tells the server that the daemon serves terminals;
+    one that finds the host not ready moves its owner's host-list version.
 
     Args:
       host_id: The host.
@@ -398,9 +400,12 @@ async def terminal_wait_route(
     """
     if auth_is_disabled(request):
         raise _forbidden()
-    await current_host(request, host_id)
+    host = await current_host(request, host_id)
     await require_instance(request, host_id, instance=instance)
     relay = get_terminal_relay(request)
+    # Marked before the bump, so a follower it wakes lists the host ready.
+    if relay.arrive(host_id):
+        hosts_changed(request, owner=host.owner)
     key = idempotency_key(request)
     return await get_replays(request).terminal_waits.run(
         None if key is None else (host_id, instance, key),
@@ -445,6 +450,8 @@ async def terminal_web_socket(websocket: WebSocket, terminal_id: UUID) -> None:
     ):
         await socket.close(wire_terminals.CLOSE_REFUSED)
         return
+    # Before the first await: the sweep may ask it from then on.
+    term.signed_in = partial(still_signed_in, websocket, identity=identity)
     await relay.attach_browser(term, socket, offset=attach[1])
     try:
         while (frame := await _read_frame(socket)) is not None:
@@ -453,8 +460,8 @@ async def terminal_web_socket(websocket: WebSocket, terminal_id: UUID) -> None:
             if not await relay.from_browser(term, *frame):
                 break
     finally:
-        relay.detach_browser(term, socket)
         await socket.close(wire_terminals.CLOSE_REFUSED)
+        await relay.detach_browser(term, socket)
 
 
 @router.websocket(HOST_TERMINAL_WS_PATH)
@@ -489,10 +496,10 @@ async def terminal_daemon_socket(
     try:
         await request_host(websocket, host_id)
         await require_instance(websocket, host_id, instance=instance)
-    except HTTPException as error:
+    except (HTTPException, NotFoundError) as error:
         await socket.close(
             wire_terminals.CLOSE_HOST_REVOKED
-            if error.status_code == 410
+            if isinstance(error, HTTPException) and error.status_code == 410
             else wire_terminals.CLOSE_REFUSED,
         )
         return
@@ -626,7 +633,7 @@ def _forbidden() -> HTTPException:
     return refusal(
         403,
         code=wire_terminals.TERMINAL_FORBIDDEN,
-        message="terminals are not available here",
+        message="Terminals are unavailable.",
     )
 
 
@@ -641,7 +648,7 @@ def _own_terminal(
     _require_origin(request)
     term = get_terminal_relay(request).terminal(terminal_id)
     if term is None or term.user != identity.email:
-        raise NotFoundError("no such terminal")
+        raise NotFoundError("This terminal is no longer available.")
     return term
 
 
@@ -660,7 +667,7 @@ async def _owned_host(request: Request, identity: AuthIdentity, *, name: str) ->
             OFFLINE_AFTER_SEC,
         )
     if host is None:
-        raise NotFoundError(f"no terminal-capable host {name}")
+        raise NotFoundError(f"Cannot open a terminal on {name}.")
     if not host["confirmed"]:
         raise refusal(
             409,
