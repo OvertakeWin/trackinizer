@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import re
 
@@ -17,12 +17,11 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 import anyio
-import uvicorn
 
 from trackinizer.client.client import Client, server_url
 from trackinizer.client.errors import ClientError
 from trackinizer.mcp.common import key_can_write
-from trackinizer.mcp.server import make_server
+from trackinizer.mcp.tools import make_server
 
 
 if TYPE_CHECKING:
@@ -30,27 +29,16 @@ if TYPE_CHECKING:
 
     from starlette.types import ASGIApp, Receive, Scope, Send
 
+    import uvicorn
+
     from trackinizer.mcp.groups import ToolGroup
+else:
+    from wrapt import lazy_import
+
+    uvicorn = lazy_import("uvicorn")
 
 
-_ENDPOINT = "/mcp"
-_LOCAL_HOSTS = (
-    "localhost",
-    "localhost:*",
-    "127.0.0.1",
-    "127.0.0.1:*",
-    "[::1]",
-    "[::1]:*",
-)
-_BEARER = re.compile(r"Bearer +([A-Za-z0-9._~+/-]+={0,2})", re.IGNORECASE | re.ASCII)
-
-
-def _unauthorized() -> Response:
-    return Response(
-        "A valid Trackinizer API token is required.",
-        status_code=401,
-        headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
-    )
+_ENDPOINT: Final = "/mcp"
 
 
 def make_http_app(
@@ -75,34 +63,23 @@ def make_http_app(
     base_url = server_url(upstream, "upstream")
     current_client = ContextVar[Client]("trackinizer_mcp_request_client")
     settings = TransportSecuritySettings(
-        allowed_hosts=[*_LOCAL_HOSTS, *allowed_hosts],
+        allowed_hosts=[
+            "localhost",
+            "localhost:*",
+            "127.0.0.1",
+            "127.0.0.1:*",
+            "[::1]",
+            "[::1]:*",
+            *allowed_hosts,
+        ],
         allowed_origins=list(allowed_origins),
     )
     security = TransportSecurityMiddleware(settings)
 
-    def role_app(*, writable: bool) -> Starlette:
-        return make_server(
-            current_client.get, allow_writes=writable, groups=groups
-        ).streamable_http_app(
-            streamable_http_path=_ENDPOINT,
-            stateless_http=True,
-            json_response=True,
-            transport_security=settings,
-            max_request_body_size=1024 * 1024,
-        )
-
-    reader_app = role_app(writable=False)
-    writer_app = role_app(writable=True)
-
-    @asynccontextmanager
-    async def lifespan(_: Starlette) -> AsyncGenerator[None]:
-        async with (
-            reader_app.router.lifespan_context(reader_app),
-            writer_app.router.lifespan_context(writer_app),
-        ):
-            yield
-
-    lifecycle = Starlette(lifespan=lifespan)
+    reader_app = _role_app(current_client, groups, settings, writable=False)
+    writer_app = _role_app(current_client, groups, settings, writable=True)
+    lifecycle = _lifecycle(reader_app, writer_app)
+    bearer = re.compile(r"Bearer +([A-Za-z0-9._~+/-]+={0,2})", re.IGNORECASE | re.ASCII)
 
     async def authenticated(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -122,7 +99,7 @@ def make_http_app(
             return
         headers = request.headers.getlist("authorization")
         match = (
-            _BEARER.fullmatch(headers[0])
+            bearer.fullmatch(headers[0])
             if len(headers) == 1 and len(headers[0]) < 512
             else None
         )
@@ -132,7 +109,7 @@ def make_http_app(
         with Client(base_url, api_key=match[1]) as client:
             try:
                 writable = await anyio.to_thread.run_sync(
-                    lambda: key_can_write(client, require_key=True)
+                    lambda: key_can_write(client, require_key=True),
                 )
             except ClientError as exc:
                 if exc.status_code == 401:
@@ -141,7 +118,8 @@ def make_http_app(
                     rejected = Response("Trackinizer denied access.", status_code=403)
                 else:
                     rejected = Response(
-                        "Trackinizer authentication unavailable.", status_code=503
+                        "Trackinizer authentication unavailable.",
+                        status_code=503,
                     )
                 await rejected(scope, receive, send)
                 return
@@ -182,3 +160,43 @@ def serve_http(
         allowed_origins=allowed_origins,
     )
     uvicorn.run(app, host=host, port=port)
+
+
+def _role_app(
+    current_client: ContextVar[Client],
+    groups: tuple[ToolGroup, ...],
+    settings: TransportSecuritySettings,
+    *,
+    writable: bool,
+) -> Starlette:
+    return make_server(
+        current_client.get,
+        allow_writes=writable,
+        groups=groups,
+    ).streamable_http_app(
+        streamable_http_path=_ENDPOINT,
+        stateless_http=True,
+        json_response=True,
+        transport_security=settings,
+        max_request_body_size=1024 * 1024,
+    )
+
+
+def _lifecycle(reader: Starlette, writer: Starlette) -> Starlette:
+    @asynccontextmanager
+    async def lifespan(_: Starlette) -> AsyncGenerator[None]:
+        async with (
+            reader.router.lifespan_context(reader),
+            writer.router.lifespan_context(writer),
+        ):
+            yield
+
+    return Starlette(lifespan=lifespan)
+
+
+def _unauthorized() -> Response:
+    return Response(
+        "A valid Trackinizer API token is required.",
+        status_code=401,
+        headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"},
+    )

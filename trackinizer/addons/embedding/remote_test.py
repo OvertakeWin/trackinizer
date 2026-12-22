@@ -64,7 +64,8 @@ async def test_voyage_roles_order_and_batch_size(
         httpx2,
         "AsyncClient",
         side_effect=partial(
-            httpx2.AsyncClient, transport=httpx2.MockTransport(provider)
+            httpx2.AsyncClient,
+            transport=httpx2.MockTransport(provider),
         ),
     ):
         assert await model.embed_batch([]) == []
@@ -109,7 +110,8 @@ async def test_openai_compatible_request(*, send_dimensions: bool) -> None:
         httpx2,
         "AsyncClient",
         side_effect=partial(
-            httpx2.AsyncClient, transport=httpx2.MockTransport(provider)
+            httpx2.AsyncClient,
+            transport=httpx2.MockTransport(provider),
         ),
     ):
         assert await model.embed_query("question") == [0, 1]
@@ -148,7 +150,8 @@ async def test_malformed_responses_are_not_retried(content: str, count: int) -> 
             httpx2,
             "AsyncClient",
             side_effect=partial(
-                httpx2.AsyncClient, transport=httpx2.MockTransport(provider)
+                httpx2.AsyncClient,
+                transport=httpx2.MockTransport(provider),
             ),
         ),
         pytest.raises(EmbeddingUnavailableError, match="Invalid embedding response"),
@@ -170,7 +173,8 @@ async def test_retries_rate_limits_and_timeouts_but_not_auth_errors() -> None:
         if status != 200:
             return httpx2.Response(status, content="private input")
         return httpx2.Response(
-            200, json={"data": [{"index": 0, "embedding": [1e308, 1e308]}]}
+            200,
+            json={"data": [{"index": 0, "embedding": [1e308, 1e308]}]},
         )
 
     model = RemoteEmbedder.Config(dim=2, retries=2, retry_delay_sec=0).make()
@@ -178,7 +182,8 @@ async def test_retries_rate_limits_and_timeouts_but_not_auth_errors() -> None:
         httpx2,
         "AsyncClient",
         side_effect=partial(
-            httpx2.AsyncClient, transport=httpx2.MockTransport(provider)
+            httpx2.AsyncClient,
+            transport=httpx2.MockTransport(provider),
         ),
     ):
         assert await model.embed_query("q") == pytest.approx([0.70710678, 0.70710678])
@@ -203,7 +208,8 @@ async def test_total_timeout_is_bounded_and_error_omits_private_text() -> None:
             httpx2,
             "AsyncClient",
             side_effect=partial(
-                httpx2.AsyncClient, transport=httpx2.MockTransport(provider)
+                httpx2.AsyncClient,
+                transport=httpx2.MockTransport(provider),
             ),
         ),
         pytest.raises(EmbeddingUnavailableError, match="provider unavailable"),
@@ -231,7 +237,8 @@ async def test_bad_keys_are_rejected_before_network(
 def test_split_models_require_explicit_vector_space() -> None:
     with pytest.raises(ValueError, match="compatible space"):
         _ = RemoteEmbedder.Config(
-            query_model="voyage-4-large", query_revision="4"
+            query_model="voyage-4-large",
+            query_revision="4",
         ).make()
 
 
@@ -290,7 +297,9 @@ async def test_gateway_owns_key_targets_fixed_endpoint_and_drops_error_content(
         assert request.headers["Authorization"] == "Bearer gateway-key"
         assert "X-Forwarded-Host" not in request.headers
         return httpx2.Response(
-            429, content="private text", headers={"Retry-After": "1"}
+            429,
+            content="private text",
+            headers={"Retry-After": "1"},
         )
 
     gateway = make_gateway(VOYAGE_ENDPOINT, key_env="TEST_EMBEDDING_KEY")

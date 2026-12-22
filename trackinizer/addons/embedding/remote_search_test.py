@@ -172,7 +172,8 @@ async def test_remote_search_warms_backfills_filters_and_recovers(
         httpx2,
         "AsyncClient",
         side_effect=partial(
-            httpx2.AsyncClient, transport=httpx2.MockTransport(provider)
+            httpx2.AsyncClient,
+            transport=httpx2.MockTransport(provider),
         ),
     ):
         task = asyncio.create_task(

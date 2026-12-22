@@ -191,7 +191,7 @@ class RemoteEmbedder:
             except _TRANSIENT_IO:
                 if attempt == config.retries:
                     raise EmbeddingUnavailableError(
-                        "Embedding provider unavailable."
+                        "Embedding provider unavailable.",
                     ) from None
             except (httpx2.HTTPError, httpx2.InvalidURL):
                 raise EmbeddingUnavailableError("Embedding request failed.") from None
@@ -201,7 +201,7 @@ class RemoteEmbedder:
                     return response
                 if status not in _TRANSIENT_STATUS or attempt == config.retries:
                     raise EmbeddingUnavailableError(
-                        f"Embedding provider returned HTTP {status}."
+                        f"Embedding provider returned HTTP {status}.",
                     )
                 retry_after = response.headers.get("Retry-After", "")
                 if (
@@ -226,7 +226,7 @@ def _validate_url(url: str) -> None:
         or any(char.isspace() or ord(char) < 32 for char in url)
     ):
         raise ValueError(
-            "Use an HTTP(S) embeddings URL without credentials or query parameters."
+            "Use an HTTP(S) embeddings URL without credentials or query parameters.",
         )
 
 

@@ -30,7 +30,7 @@ def provider_endpoint() -> tuple[Literal["voyage", "openai"], str]:
     provider = os.environ.get("TRACKINIZER_EMBEDDING_PROVIDER", "voyage")
     if provider not in ("voyage", "openai"):
         raise DeploymentError(
-            "TRACKINIZER_EMBEDDING_PROVIDER must be voyage or openai."
+            "TRACKINIZER_EMBEDDING_PROVIDER must be voyage or openai.",
         )
     default = (
         VOYAGE_ENDPOINT

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Annotated
 from uuid import UUID
 
 import functools
+import re
 
 from pydantic import Field
 
@@ -52,7 +53,8 @@ def key_can_write(client: Client, *, require_key: bool) -> bool:
         if not valid:
             # The no-auth profile answers 200 with no authenticated key ID.
             raise ClientError(
-                "A valid Trackinizer API token is required.", status_code=401
+                "A valid Trackinizer API token is required.",
+                status_code=401,
             )
     role = profile.get("role")
     if role not in ("viewer", "writer", "admin"):
@@ -61,11 +63,20 @@ def key_can_write(client: Client, *, require_key: bool) -> bool:
 
 
 def tool_errors[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
-    """Return a tool that surfaces actionable client errors."""
-    from mcp.server.mcpserver.exceptions import ToolError  # noqa: PLC0415 -- optional SDK
+    """Return a tool that surfaces actionable client errors.
+
+    Args:
+      fn: Tool implementation.
+
+    Returns:
+      tool: The wrapped callable with its public MCP description.
+
+    """
 
     @functools.wraps(fn)
     def call(*args: P.args, **kwargs: P.kwargs) -> R:
+        from mcp.server.mcpserver.exceptions import ToolError  # noqa: PLC0415 -- The base wheel has no MCP SDK.
+
         try:
             return fn(*args, **kwargs)
         except ClientError as exc:
@@ -73,6 +84,10 @@ def tool_errors[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
+    # The SDK already publishes the parameter and return schemas separately.
+    if call.__doc__ is not None:
+        summary = re.split(r"\n\s*(?:Args|Returns):\n", call.__doc__, maxsplit=1)[0]
+        call.__doc__ = summary + "\n" if "\n" in summary else summary
     return call
 
 

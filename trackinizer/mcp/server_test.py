@@ -15,7 +15,7 @@ import pytest
 
 from trackinizer.client.client import Client
 from trackinizer.mcp import server
-from trackinizer.mcp.server import make_server
+from trackinizer.mcp.tools import make_server
 
 
 def test_write_tools_require_opt_in() -> None:
@@ -61,10 +61,13 @@ def test_write_tools_require_opt_in() -> None:
 
 
 @pytest.mark.parametrize(
-    ("role", "allow_writes"), [("viewer", False), ("writer", True)]
+    ("role", "allow_writes"),
+    [("viewer", False), ("writer", True)],
 )
 def test_stdio_preserves_the_upstream_port(
-    monkeypatch: pytest.MonkeyPatch, role: str, allow_writes: bool
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    allow_writes: bool,
 ) -> None:
     monkeypatch.setenv("TRACKINIZER_URL", "http://127.0.0.1:18765")
     monkeypatch.setattr(sys, "argv", ["trackinizer-mcp"])
@@ -92,7 +95,7 @@ def test_optional_groups_keep_writes_separately_gated() -> None:
         core = {t.name for t in asyncio.run(make_server(client).list_tools())}
         enabled = asyncio.run(make_server(client, groups=groups).list_tools())
         write_enabled = asyncio.run(
-            make_server(client, groups=groups, allow_writes=True).list_tools()
+            make_server(client, groups=groups, allow_writes=True).list_tools(),
         )
         core_writes = {
             t.name
@@ -127,7 +130,9 @@ def test_next_issue_reads_and_write_refusal_reaches_caller() -> None:
         assert request.headers["Authorization"] == "Bearer viewer-test-token"
         if request.method == "GET":
             return httpx2.Response(
-                200, content=b"null", headers={"Content-Type": "application/json"}
+                200,
+                content=b"null",
+                headers={"Content-Type": "application/json"},
             )
         return httpx2.Response(403, json={"detail": "writer role required"})
 
@@ -193,7 +198,7 @@ def test_optional_adapters_use_bounded_and_typed_api_requests() -> None:
                 "offset": 5,
                 "size": 11,
                 "ended": True,
-            }
+            },
         },
         f"/api/code/records/{uid}/snapshot": {
             "record_id": uid,
@@ -217,12 +222,17 @@ def test_optional_adapters_use_bounded_and_typed_api_requests() -> None:
         async def call(tool: str, **args: object) -> dict[str, object]:
             result = await server.call_tool(tool, args)
             assert isinstance(result, CallToolResult)
-            return from_plain(result.structured_content, dict[str, object])
+            content: object = getattr(result, "structured_content", None)
+            return from_plain(content, dict[str, object])
 
         await call("list_sessions", limit=3)
         assert (await call("get_session", ref=uid))["parts"] == []
         records = await call(
-            "get_session_records", ref=uid, part=1, after_idx=2, limit=1
+            "get_session_records",
+            ref=uid,
+            part=1,
+            after_idx=2,
+            limit=1,
         )
         assert records["next_after_idx"] == 3
         assert records["records"] == [
@@ -232,7 +242,7 @@ def test_optional_adapters_use_bounded_and_typed_api_requests() -> None:
                 "text": "x" * 4000,
                 "model": None,
                 "truncated": True,
-            }
+            },
         ]
         assert (await call("send_session_message", target="lead#42", text="Test"))[
             "delivered"
@@ -260,7 +270,8 @@ def test_optional_adapters_use_bounded_and_typed_api_requests() -> None:
         }
 
     with Client(
-        "http://127.0.0.1:8765", transport=httpx2.MockTransport(respond)
+        "http://127.0.0.1:8765",
+        transport=httpx2.MockTransport(respond),
     ) as client:
         asyncio.run(
             exercise(
@@ -268,8 +279,8 @@ def test_optional_adapters_use_bounded_and_typed_api_requests() -> None:
                     client,
                     allow_writes=True,
                     groups=("sessions", "workspaces", "operations"),
-                )
-            )
+                ),
+            ),
         )
     assert (
         requests[f"/api/sessions/{uid}/records"].url.params["plaintext_only"] == "True"
@@ -277,3 +288,9 @@ def test_optional_adapters_use_bounded_and_typed_api_requests() -> None:
     assert requests[f"/api/sessions/{uid}/records"].url.params["limit"] == "1"
     assert requests["/api/messages"].method == "POST"
     assert requests[f"/api/canvases/{uid}/operations"].method == "POST"
+
+
+if __name__ == "__main__":
+    from trackinizer.lib.testing.runner import test_main
+
+    test_main(__file__)

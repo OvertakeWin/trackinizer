@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 from starlette.testclient import TestClient
+from treekle import from_plain
 
 import httpx2
 import pytest
@@ -16,6 +17,12 @@ _HEADERS = {
     "Accept": "application/json, text/event-stream",
     "MCP-Protocol-Version": "2025-11-25",
 }
+
+
+def _result(response: httpx2.Response) -> dict[str, object]:
+    assert response.status_code == 200
+    body = from_plain(response.json(), dict[str, object])
+    return from_plain(body["result"], dict[str, object])
 
 
 def _tool(name: str, arguments: dict[str, object]) -> dict[str, object]:
@@ -44,7 +51,8 @@ def test_http_auth_uses_only_the_current_requests_token(
             if presented not in roles:
                 return httpx2.Response(401, json={"detail": "invalid token"})
             return httpx2.Response(
-                200, json={"api_key_id": profile_key, "role": roles[presented]}
+                200,
+                json={"api_key_id": profile_key, "role": roles[presented]},
             )
         if request.url.path == "/api/inquiries/next_issue":
             return httpx2.Response(200, json={"title": presented})
@@ -54,7 +62,9 @@ def test_http_auth_uses_only_the_current_requests_token(
 
     def new_client(base_url: str, *, api_key: str) -> Client:
         return Client(
-            base_url, api_key=api_key, transport=httpx2.MockTransport(backend)
+            base_url,
+            api_key=api_key,
+            transport=httpx2.MockTransport(backend),
         )
 
     monkeypatch.setattr(http, "Client", new_client)
@@ -66,13 +76,17 @@ def test_http_auth_uses_only_the_current_requests_token(
         assert unauthorized.headers["WWW-Authenticate"] == "Bearer"
         assert (
             client.post(
-                "/mcp", json=body, headers={"Authorization": "Bearer no-auth-mode"}
+                "/mcp",
+                json=body,
+                headers={"Authorization": "Bearer no-auth-mode"},
             ).status_code
             == 401
         )
         assert (
             client.post(
-                "/mcp", json=body, headers={"Authorization": "Bearer revoked"}
+                "/mcp",
+                json=body,
+                headers={"Authorization": "Bearer revoked"},
             ).status_code
             == 401
         )
@@ -87,25 +101,32 @@ def test_http_auth_uses_only_the_current_requests_token(
         auth = {"Authorization": "Bearer writer-key"}
         assert (
             client.post(
-                "/mcp", json=body, headers={**auth, "Origin": "https://example.com"}
+                "/mcp",
+                json=body,
+                headers={**auth, "Origin": "https://example.com"},
             ).status_code
             == 403
         )
         assert (
             client.post(
-                "/mcp", json=body, headers={**auth, "Host": "example.com"}
+                "/mcp",
+                json=body,
+                headers={**auth, "Host": "example.com"},
             ).status_code
             == 421
         )
 
         def post(token: str, request: dict[str, object]) -> httpx2.Response:
             return client.post(
-                "/mcp", json=request, headers={"Authorization": f"Bearer {token}"}
+                "/mcp",
+                json=request,
+                headers={"Authorization": f"Bearer {token}"},
             )
 
         def catalog(token: str) -> set[str]:
             response = post(token, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-            return {tool["name"] for tool in response.json()["result"]["tools"]}
+            tools = from_plain(_result(response)["tools"], list[dict[str, object]])
+            return {from_plain(tool["name"], str) for tool in tools}
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             viewer_catalog = executor.submit(catalog, "viewer-key")
@@ -116,21 +137,25 @@ def test_http_auth_uses_only_the_current_requests_token(
             assert "create_issue" in writer_catalog.result()
             viewer = executor.submit(post, "viewer-key", body)
             writer = executor.submit(post, "writer-key", body)
-            assert (
-                viewer.result().json()["result"]["structuredContent"]["issue"]["title"]
-                == "viewer-key"
-            )
-            assert (
-                writer.result().json()["result"]["structuredContent"]["issue"]["title"]
-                == "writer-key"
-            )
+            for future, key in ((viewer, "viewer-key"), (writer, "writer-key")):
+                content = _result(future.result())["structuredContent"]
+                assert content == {"issue": {"title": key}}
         write = _tool("create_issue", {"title": "Track this"})
         denied = post("viewer-key", write)
-        assert denied.json()["result"]["isError"] is True
+        assert _result(denied)["isError"] is True
         accepted = post("writer-key", write)
-        assert accepted.json()["result"]["structuredContent"]["id"] == uid
+        assert (
+            from_plain(_result(accepted)["structuredContent"], dict[str, object])["id"]
+            == uid
+        )
         assert accepted.status_code == 200
         assert catalog("admin-key") == catalog("writer-key")
         roles["writer-key"] = "viewer"
         assert catalog("writer-key") == catalog("viewer-key")
-        assert post("writer-key", write).json()["result"]["isError"] is True
+        assert _result(post("writer-key", write))["isError"] is True
+
+
+if __name__ == "__main__":
+    from trackinizer.lib.testing.runner import test_main
+
+    test_main(__file__)

@@ -4649,7 +4649,10 @@ def test_claim_next_issue_posts_owner_actor_and_reason_and_reads_the_claim() -> 
         httpx2.Response(200, content=b""),
     ) as client:
         first = client.claim_next_issue(
-            owner="ada", actor="bot", reason="queue", idempotency_key=key
+            owner="ada",
+            actor="bot",
+            reason="queue",
+            idempotency_key=key,
         )
         second = client.claim_next_issue(owner="ada")
 
